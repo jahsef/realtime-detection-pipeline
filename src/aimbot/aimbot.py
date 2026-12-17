@@ -203,20 +203,27 @@ class Aimbot:
         return raw_deltas, scaled_deltas
 
     def _apply_recoil_pull(self) -> None:
-        """Pull down once per LMB press while ADS. Rising edge only — level-triggered
-        would pull every frame the button is held. Spread out by the mouse thread if it
-        is on, otherwise it goes out as one step.
+        """Recoil pull while ADS, either once per LMB press or for as long as it is held.
+
+        continuous_pull_down makes on_click_pull_down_px a RATE (px/sec) divided across
+        frames, not a per-frame amount — 16 px/frame at 144fps would be 2300 px/s.
+        Spread out by the mouse thread if it is on, otherwise it goes out as one step.
 
         The edge is tracked even on frames that don't pull, so clicking without ADS and
         then holding both doesn't fire a pull without a fresh click.
         """
-        px = self.cfg['input_settings'].get('on_click_pull_down_px', 0)
+        inp = self.cfg['input_settings']
+        px = inp.get('on_click_pull_down_px', 0)
         if not px:
             return
         down = self.inputdetector.is_lmb_pressed
-        if (down and not self._lmb_was_down
-                and self.inputdetector.is_toggled
-                and self.inputdetector.is_rmb_pressed):
+        armed = (down and self.inputdetector.is_toggled
+                 and self.inputdetector.is_rmb_pressed)
+        if inp.get('continuous_pull_down', False):
+            fps = self.fps_tracker.get_fps()
+            if armed and fps > 0:   # 0 while the fps buffer warms up
+                self.mousemover.pull(0.0, float(px) / fps)
+        elif armed and not self._lmb_was_down:
             self.mousemover.pull(0.0, float(px))
         self._lmb_was_down = down
 
@@ -388,7 +395,7 @@ class Aimbot:
         # window center.
         untracked = detections[:, 4] < 0
         filtered_detections = detections[(lifetimes >= min_age) | untracked]
-
+        
         raw_deltas = (0,0)
         scaled_deltas = (0,0)
         if len(filtered_detections) > 0:

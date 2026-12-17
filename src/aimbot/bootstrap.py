@@ -11,6 +11,8 @@ import betterercam
 from screeninfo import get_monitors
 
 from .engine.hsv_crosshair import HSVCrosshairDetector
+
+CROSSHAIR_KERNELS = ("red_dot", "tracer", "scope", "scope+red_dot")
 from .input import inputdetector, mousemover
 from .utils.utils import log
 
@@ -36,10 +38,25 @@ def validate_targeting_config(cfg: dict) -> None:
         )
 
     if hsv_xh:
+        kernel = ts['hsv_settings']['crosshair_kernel']
+        if kernel not in CROSSHAIR_KERNELS:
+            raise ValueError(
+                f"Invalid 'hsv_settings.crosshair_kernel': {kernel!r}. Must be one of {list(CROSSHAIR_KERNELS)}."
+            )
         scheme = ts['hsv_settings']['voting_scheme']
-        if scheme not in HSVCrosshairDetector.VOTING_SCHEMES:
+        if kernel != "scope" and scheme not in HSVCrosshairDetector.VOTING_SCHEMES:
             raise ValueError(
                 f"Invalid 'hsv_settings.voting_scheme': {scheme!r}. Must be one of {list(HSVCrosshairDetector.VOTING_SCHEMES)}."
+            )
+        if kernel == "scope+red_dot" and scheme != "heuristic_spam":
+            raise ValueError(
+                "Invalid targeting configuration: crosshair_kernel 'scope+red_dot' runs the fused "
+                "red_dot kernel, so voting_scheme must be 'heuristic_spam'."
+            )
+        if kernel == "tracer" and scheme == "heuristic_spam":
+            raise ValueError(
+                "Invalid targeting configuration: crosshair_kernel 'tracer' does not work with "
+                "voting_scheme 'heuristic_spam' (it filters out thin tracer streaks). Use 'weighted_center'."
             )
 
 

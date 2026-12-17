@@ -242,3 +242,57 @@ class TestRecoilPull:
         for _ in range(3):
             h.step([], ads=True)
         assert pulls == []
+
+
+class TestContinuousPull:
+    """continuous_pull_down turns the one-shot into automatic recoil, px per SECOND."""
+
+    def setup_bot(self, h, px, fps):
+        h.cfg["input_settings"]["on_click_pull_down_px"] = px
+        h.cfg["input_settings"]["continuous_pull_down"] = True
+        h.bot.fps_tracker = type("F", (), {"get_fps": staticmethod(lambda: fps),
+                                           "update": staticmethod(lambda: None),
+                                           "print_fps": staticmethod(lambda: None),
+                                           "buffer": []})()
+        pulls = []
+        h.bot.mousemover.pull = lambda dx, dy: pulls.append((dx, dy))
+        h.inputdetector.is_lmb_pressed = True
+        return pulls
+
+    def test_pulls_every_frame_while_held(self, make_harness):
+        h = make_harness()
+        pulls = self.setup_bot(h, 144.0, 144.0)
+        for _ in range(5):
+            h.step([])
+        assert pulls == [(0.0, 1.0)] * 5, "144 px/s at 144fps is 1 px/frame"
+
+    def test_rate_is_framerate_independent(self, make_harness):
+        """Half the fps, twice the per-frame step — same px/sec either way."""
+        h = make_harness()
+        pulls = self.setup_bot(h, 144.0, 72.0)
+        h.step([])
+        assert pulls == [(0.0, 2.0)]
+
+    def test_stops_on_release(self, make_harness):
+        h = make_harness()
+        pulls = self.setup_bot(h, 144.0, 144.0)
+        h.step([])
+        h.inputdetector.is_lmb_pressed = False
+        for _ in range(3):
+            h.step([])
+        assert pulls == [(0.0, 1.0)], "released button must stop pulling"
+
+    def test_still_gated_by_ads_and_toggle(self, make_harness):
+        h = make_harness()
+        pulls = self.setup_bot(h, 144.0, 144.0)
+        h.step([], ads=False)
+        h.inputdetector.is_toggled = False
+        h.step([], ads=True)
+        assert pulls == []
+
+    def test_warmup_fps_of_zero_does_not_divide(self, make_harness):
+        """get_fps() returns 0.0 until the buffer fills; that must not ZeroDivisionError."""
+        h = make_harness()
+        pulls = self.setup_bot(h, 144.0, 0.0)
+        h.step([])
+        assert pulls == []

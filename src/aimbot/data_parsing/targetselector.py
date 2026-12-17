@@ -143,15 +143,16 @@ class TargetSelector:
             ):
         # Tuning constants
         #for lead (momentum based leading)
-        self.MOVEMENT_BUFFER_LENGTH = 64
-        self.WMA_VELOCITY_THRESHOLD = 72 #soft gating, starts thresholding @ 0.5 of this threshold. the hard gate is the num u put here
-        self.BASE_LEAD_SENS = 0.32
+        self.MOVEMENT_BUFFER_LENGTH = 512 #total ring. sized for the longest consumer
+        self.WMA_WINDOW = 64 #newest N of the ring the WMA averages over. <= ring length
+        self.WMA_VELOCITY_THRESHOLD = 16 #soft gating, starts thresholding @ 0.5 of this threshold. the hard gate is the num u put here
+        self.BASE_LEAD_SENS = 0.45
         self.LEAD_AGE_WARMUP_FRAMES = 12 # linear warmup: 0 lead at age 0, full lead at this age
-        self.TARGET_SWITCH_DECAY = 0.3 #keep 30% of old momentum when switching targets
+        self.TARGET_SWITCH_DECAY = 0.5 #keep 30% of old momentum when switching targets
         self.LEAD_X_SCALE = 1.0
         self.LEAD_Y_SCALE = 1.0#may want to lessen y momentum sometimes tbh
-        self.LEAD_SENS_EMA_ALPHA = 0.10 # EMA smoothing for lead_sensitivity (lower = smoother)
-        self.rsi_dampener = RSIDampener(periods=(32, 128, 512), k=12) #higher k = less dampening. lower k = higher dampening, can adversely put sens low at all times rather than damping effectively
+        self.LEAD_SENS_EMA_ALPHA = 0.33 # EMA smoothing for lead_sensitivity (lower = smoother)
+        self.rsi_dampener = RSIDampener(periods=(32, 128, 512), k=1) #higher k = less dampening. lower k = higher dampening, can adversely put sens low at all times rather than damping effectively
         self._lead_sens_ema = self.BASE_LEAD_SENS
         
         # Physics and targeting constants
@@ -161,6 +162,7 @@ class TargetSelector:
         self.TARGET_REAL_WIDTH = 3.5
         self.DISTANCE_CALIBRATION_FACTOR = 0.40
         self.MIN_DISTANCE = 1.0  # studs; floor so degenerate boxes can't NaN the drop math
+        self.TARGET_MIN_WIDTH = 2.0  # shoulder width head-on, vs 3.5 side-on
         
         
 
@@ -190,9 +192,15 @@ class TargetSelector:
         self.hfov_rad = np.deg2rad(self.FOV_DEGREES)
         self.vfov_rad = 2 * np.arctan(np.tan(self.hfov_rad/2) * (self.screen_height/self.screen_width))
 
+        if not 1 <= self.WMA_WINDOW <= self.MOVEMENT_BUFFER_LENGTH:
+            raise ValueError(f"WMA_WINDOW {self.WMA_WINDOW} must be in "
+                             f"[1, {self.MOVEMENT_BUFFER_LENGTH}]")
         self.buffer = RingBuffer2D(self.MOVEMENT_BUFFER_LENGTH)
-        self.weights = np.arange(self.MOVEMENT_BUFFER_LENGTH, 0, -1, dtype=np.float64)  # [n,n-1,...,1]
-        self.weights = self.weights / self.weights.sum()  # normalize
+        # ordered() is newest-first, so the WMA weights sit at the front and everything
+        # past WMA_WINDOW is zero — one ring, the dot product masks off the older tail
+        self.weights = np.zeros(self.MOVEMENT_BUFFER_LENGTH, dtype=np.float64)
+        w = np.arange(self.WMA_WINDOW, 0, -1, dtype=np.float64)  # [n,n-1,...,1]
+        self.weights[:self.WMA_WINDOW] = w / w.sum()  # normalize
         self.target_lru = OrderedDict()
         self.last_target_id = None #for target-aware momentum decay
         # last selected enemy detection row (10-col tracker output), or None.
@@ -205,50 +213,41 @@ class TargetSelector:
 
     def _calculate_distance(self, target_height_pixels=None, target_width_pixels=None):
         """
-        Distance from apparent angular size, blending height and width estimates by
-        inverse variance. Aspect ratio detects vertical occlusion (legs covered,
-        headglitching) and down-weights the height estimate accordingly.
+        Distance from apparent angular size, measured off WIDTH.
+
+        Width survives what actually occludes targets — legs behind terrain, torso behind
+        cover, crouching — while height collapses and reads as far away, which is what
+        piles on drop. The only thing that shrinks width is the target turning to face
+        you, and turning RAISES the height/width ratio, which occlusion can never do. So
+        a tall narrow box is a trustworthy "facing me" signal, and it is the one case
+        where the assumed width comes down. Height is the fallback when there's no width.
         """
         # supposedly most games use tan fov scaling rather than linear
         eff_vert_fov = 2 * np.atan(np.tan(self.vfov_rad / 2) / self.zoom)
         eff_horiz_fov = 2 * np.atan(np.tan(self.hfov_rad / 2) / self.zoom)
 
-        # Expected ratio is TARGET_REAL_HEIGHT / TARGET_REAL_WIDTH (~1.43 for 5/3.5).
-        # Lower observed ratio means the target appears "too wide" (vertically occluded).
-        # 1.0 = fully trusted, ->0 = box is squat so its height is probably cut off.
-        height_trust = 1.0
-        if target_height_pixels and target_width_pixels:
-            expected_ratio = self.TARGET_REAL_HEIGHT / self.TARGET_REAL_WIDTH
-            ratio_factor = (target_height_pixels / target_width_pixels) / expected_ratio
-            ratio_factor = max(0.3, min(1.0, ratio_factor))  # below 0.3 is extreme occlusion
-            height_trust = ratio_factor ** 2  # squared: more aggressive for occluded targets
+        if not target_width_pixels:
+            if not target_height_pixels:
+                # degenerate 0x0 box: nothing measurable. distance 0 would NaN the
+                # drop math downstream (real_drop / distance) — return the floor.
+                return self.MIN_DISTANCE
+            angular_v = target_height_pixels / (self.screen_height / eff_vert_fov)
+            distance = self.TARGET_REAL_HEIGHT / (2 * math.tan(angular_v / 2))
+            return max(self.MIN_DISTANCE, distance * self.DISTANCE_CALIBRATION_FACTOR)
 
-        # Inverse-variance blend. For a size-based estimate d = S/theta, the relative
-        # error is just (pixel localisation noise / apparent size in pixels), so the
-        # weight goes as pixels**2 — a small, far target is the unreliable one. Same
-        # pixel noise on both axes, so it cancels out of the ratio.
-        distances = []
-        weights = []
+        angular_h = target_width_pixels / (self.screen_width / eff_horiz_fov)
+        real_w = self.TARGET_REAL_WIDTH
         if target_height_pixels:
-            px_per_rad = self.screen_height / eff_vert_fov
-            angular_size = target_height_pixels / px_per_rad
-            distances.append(self.TARGET_REAL_HEIGHT / (2 * math.tan(angular_size / 2)))
-            weights.append(target_height_pixels ** 2 * height_trust)
+            angular_v = target_height_pixels / (self.screen_height / eff_vert_fov)
+            ratio = angular_v / angular_h
+            # only a box TALLER than side-on proportions narrows the assumed width. a
+            # squat box means occlusion, and occlusion doesn't move the shoulders.
+            if ratio > self.TARGET_REAL_HEIGHT / self.TARGET_REAL_WIDTH:
+                real_w = min(self.TARGET_REAL_WIDTH,
+                             max(self.TARGET_MIN_WIDTH, self.TARGET_REAL_HEIGHT / ratio))
 
-        if target_width_pixels:
-            px_per_rad = self.screen_width / eff_horiz_fov
-            angular_size = target_width_pixels / px_per_rad
-            distances.append(self.TARGET_REAL_WIDTH / (2 * math.tan(angular_size / 2)))
-            weights.append(target_width_pixels ** 2)
-
-        if not distances:
-            # degenerate 0x0 box: nothing measurable. distance 0 would NaN the
-            # drop math downstream (real_drop / distance) — return the floor instead.
-            return self.MIN_DISTANCE
-
-        weighted_distance = sum(d * w for d, w in zip(distances, weights)) / sum(weights)
-
-        return max(self.MIN_DISTANCE, weighted_distance * self.DISTANCE_CALIBRATION_FACTOR)
+        distance = real_w / (2 * math.tan(angular_h / 2))
+        return max(self.MIN_DISTANCE, distance * self.DISTANCE_CALIBRATION_FACTOR)
     
     def _calculate_travel_time(self, delta_x):
         time_of_flight = delta_x / self.projectile_velocity

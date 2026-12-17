@@ -45,6 +45,33 @@ class TestValidateTargetingConfig:
         with pytest.raises(ValueError, match="voting_scheme"):
             self.validate(cfg)
 
+    def test_tracer_kernel_with_heuristic_spam_rejected(self, cfg):
+        cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "tracer"
+        with pytest.raises(ValueError, match="tracer"):
+            self.validate(cfg)
+
+    def test_unknown_crosshair_kernel_rejected(self, cfg):
+        cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "vibes"
+        with pytest.raises(ValueError, match="crosshair_kernel"):
+            self.validate(cfg)
+
+    def test_scope_red_dot_needs_heuristic_spam(self, cfg):
+        cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "scope+red_dot"
+        self.validate(cfg)
+        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "weighted_center"
+        with pytest.raises(ValueError, match="heuristic_spam"):
+            self.validate(cfg)
+
+    def test_scope_kernel_ignores_voting_scheme(self, cfg):
+        cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "scope"
+        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "vibes"
+        self.validate(cfg)
+
+    def test_tracer_kernel_with_weighted_center_is_fine(self, cfg):
+        cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "tracer"
+        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "weighted_center"
+        self.validate(cfg)
+
     def test_voting_scheme_unchecked_when_hsv_disabled(self, cfg):
         cfg["targeting_settings"]["hsv_settings"]["enabled"] = False
         cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "vibes"

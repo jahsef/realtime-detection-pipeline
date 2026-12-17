@@ -1,0 +1,3 @@
+# Tracer HSV mode
+
+Sample tracer and non-tracer pixels with `src/tests/hsv_viewer.py` into `data/tracer_hsv.txt` and `data/non_tracer_hsv.txt` (one `h,s,v` per line), and check how they separate with `src/tests/pca_tracer_hsv.py`. Run `src/tests/optimize_tracer_hsv.py` to get the widest HSV box that maximizes F1 within ±20% of the observed tracer range, then preview it live with `src/tests/fart_tracer.py`. Paste the result into the `_TRACER_HSV_*` constants in `src/aimbot/engine/hsv_crosshair.py`, which are used when `hsv_settings.crosshair_kernel` is `"tracer"` (requires `voting_scheme` other than `heuristic_spam`) along with a 2x2 erosion that drops thin, far-away tracers before voting.

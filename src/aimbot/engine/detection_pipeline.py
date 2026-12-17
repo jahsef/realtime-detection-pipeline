@@ -7,6 +7,7 @@ from sr import SRModel
 
 from . import model
 from .hsv_crosshair import HSVCrosshairDetector
+from .scope_crosshair import ScopeCrosshairDetector, ScopeRedDotDetector
 from .yolo_decode import decode_baked, decode_raw, nms_pack
 from ..utils.utils import log
 
@@ -94,17 +95,24 @@ class DetectionPipeline:
         log(f"loaded sr model: {sr.describe()}", "INFO")
         return sr
 
-    def _build_hsv_detector(self, cfg) -> HSVCrosshairDetector | None:
+    def _build_hsv_detector(self, cfg) -> HSVCrosshairDetector | ScopeCrosshairDetector | ScopeRedDotDetector | None:
         ts = cfg['targeting_settings']
         hsv_cfg = ts['hsv_settings']
         if not hsv_cfg['enabled']:
             return None
+        kernel = hsv_cfg['crosshair_kernel']
+        if kernel == "scope":
+            return ScopeCrosshairDetector(ts['crosshair_cls_id'], self.base_hw_capture)
         crop = hsv_cfg['center_crop']
+        if kernel == "scope+red_dot":
+            return ScopeRedDotDetector(ts['crosshair_cls_id'], self.base_hw_capture,
+                                       tuple(crop) if crop else None)
         return HSVCrosshairDetector(
             voting_scheme=hsv_cfg['voting_scheme'],
             crosshair_cls_id=ts['crosshair_cls_id'],
             frame_hw=self.base_hw_capture,
             center_crop_hw=tuple(crop) if crop else None,
+            kernel=kernel,
         )
 
     # --- main entry point -----------------------------------------------------

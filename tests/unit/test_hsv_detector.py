@@ -207,3 +207,24 @@ class TestHeuristicSpam:
         spam_err = abs(spam_cy - 320) + abs(spam_cx - 320)
         wc_err = abs(wc_cy - 320) + abs(wc_cx - 320)
         assert spam_err <= wc_err, f"heuristic_spam {spam_err:.1f} vs weighted_center {wc_err:.1f}"
+
+class TestTracerMode:
+    TRACER_RGB = (230, 150, 180)
+
+    def _streak(self, thickness):
+        f = cp.zeros((*FRAME_HW, 3), dtype=cp.uint8)
+        f[300:300 + thickness, 260:380] = cp.array(self.TRACER_RGB, dtype=cp.uint8)
+        return f
+
+    def _detector(self):
+        return HSVCrosshairDetector("weighted_center", CLS_ID, FRAME_HW, CROP_HW, kernel="tracer")
+
+    def test_thick_tracer_detected(self):
+        assert self._detector().detect(self._streak(3)).shape == (1, 6)
+
+    def test_thin_far_tracer_eroded_away(self):
+        assert self._detector().detect(self._streak(1)).shape == (0, 6)
+
+    def test_rejects_heuristic_spam(self):
+        with pytest.raises(ValueError, match="tracer"):
+            HSVCrosshairDetector("heuristic_spam", CLS_ID, FRAME_HW, CROP_HW, kernel="tracer")

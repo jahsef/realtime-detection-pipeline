@@ -135,69 +135,135 @@ class TestDistance:
         assert ts._calculate_distance(target_height_pixels=None, target_width_pixels=42) > 0
 
     @staticmethod
-    def _blend_position(ts, h, w):
-        """Where the blend sits between the height-only and width-only estimates.
-        0 = entirely height, 1 = entirely width."""
-        blended = ts._calculate_distance(target_height_pixels=h, target_width_pixels=w)
-        d_h = ts._calculate_distance(target_height_pixels=h, target_width_pixels=None)
-        d_w = ts._calculate_distance(target_height_pixels=None, target_width_pixels=w)
-        return (blended - d_h) / (d_w - d_h)
-
-    def test_occluded_box_leans_on_the_width_estimate(self, ts):
-        """A squat box means the legs are cut off, so its height-derived distance is
-        the less trustworthy half of the blend."""
-        assert self._blend_position(ts, h=60, w=100) > 0.5
-
-    @staticmethod
-    def _reference_blend(ts, h, w, height_trust):
-        """The blend written out longhand, with trust as a free parameter so the
-        occlusion term can be switched off independently of the box shape."""
+    def _angulars(ts, h, w):
         eff_v = 2 * np.atan(np.tan(ts.vfov_rad / 2) / ts.zoom)
         eff_h = 2 * np.atan(np.tan(ts.hfov_rad / 2) / ts.zoom)
-        th = h / (ts.screen_height / eff_v)
-        tw = w / (ts.screen_width / eff_h)
-        d_h = ts.TARGET_REAL_HEIGHT / (2 * math.tan(th / 2))
-        d_w = ts.TARGET_REAL_WIDTH / (2 * math.tan(tw / 2))
-        wt_h, wt_w = h ** 2 * height_trust, w ** 2
-        blended = (d_h * wt_h + d_w * wt_w) / (wt_h + wt_w)
-        return max(ts.MIN_DISTANCE, blended * ts.DISTANCE_CALIBRATION_FACTOR)
+        return h / (ts.screen_height / eff_v), w / (ts.screen_width / eff_h)
 
-    @staticmethod
-    def _trust(ts, h, w):
-        expected = ts.TARGET_REAL_HEIGHT / ts.TARGET_REAL_WIDTH
-        return max(0.3, min(1.0, (h / w) / expected)) ** 2
+    @classmethod
+    def _project(cls, ts, real_h, real_w, d):
+        """The box a target of these real dimensions makes at distance d."""
+        eff_v = 2 * np.atan(np.tan(ts.vfov_rad / 2) / ts.zoom)
+        eff_h = 2 * np.atan(np.tan(ts.hfov_rad / 2) / ts.zoom)
+        return (2 * math.atan(real_h / (2 * d)) * (ts.screen_height / eff_v),
+                2 * math.atan(real_w / (2 * d)) * (ts.screen_width / eff_h))
+
+    @classmethod
+    def _axis_distances(cls, ts, h, w):
+        """The two per-axis estimates the blend actually sees. Not the same as calling
+        _calculate_distance one axis at a time — that skips the pose vote."""
+        av, ah = cls._angulars(ts, h, w)
+        real_h, real_w = ts._pose_dims(av, ah)
+        return real_h / (2 * math.tan(av / 2)), real_w / (2 * math.tan(ah / 2))
+
+    @classmethod
+    def _blend_position(cls, ts, h, w):
+        """Where the blend sits between the two axis estimates. 0 = height, 1 = width."""
+        d_h, d_w = cls._axis_distances(ts, h, w)
+        blended = ts._calculate_distance(h, w) / ts.DISTANCE_CALIBRATION_FACTOR
+        return (blended - d_h) / (d_w - d_h)
+
+    @classmethod
+    def _trust(cls, ts, h, w):
+        """(height_trust, width_trust), same clamps as the implementation. This is a
+        residual now — mismatch left over after the pose vote, not against standing."""
+        av, ah = cls._angulars(ts, h, w)
+        real_h, real_w = ts._pose_dims(av, ah)
+        r = (av / ah) / (real_h / real_w)
+        return (max(ts.MIN_AXIS_TRUST, min(1.0, r)) ** 2,
+                max(ts.MIN_AXIS_TRUST, min(1.0, 1.0 / r)) ** 2)
+
+    @classmethod
+    def _reference_blend(cls, ts, h, w, height_trust=None, width_trust=None, slack=None):
+        """The blend written out longhand, with the trusts as free parameters so they
+        can be switched off independently of the box shape."""
+        d_h, d_w = cls._axis_distances(ts, h, w)
+        if height_trust is None:
+            height_trust, width_trust = cls._trust(ts, h, w)
+        wt_h, wt_w = h ** 2 * height_trust, w ** 2 * width_trust
+        blended = (d_h * wt_h + d_w * wt_w) / (wt_h + wt_w)
+        slack = ts.SOFT_MIN_SLACK if slack is None else slack
+        blended = min(blended, min(d_h, d_w) * slack)
+        return max(ts.MIN_DISTANCE, blended * ts.DISTANCE_CALIBRATION_FACTOR)
 
     def test_matches_the_inverse_variance_blend(self, ts):
         for h, w in [(60, 100), (143, 100), (200, 60)]:
             assert ts._calculate_distance(h, w) == pytest.approx(
-                self._reference_blend(ts, h, w, self._trust(ts, h, w)))
+                self._reference_blend(ts, h, w))
 
-    def test_small_targets_are_weighted_less(self, ts):
-        """Weight goes as pixels**2, so the axis with more pixels on it drives the
-        blend. A tall thin box should lean on its height estimate."""
-        h, w = 200, 40
-        blended = ts._calculate_distance(target_height_pixels=h, target_width_pixels=w)
-        d_h = ts._calculate_distance(target_height_pixels=h, target_width_pixels=None)
-        d_w = ts._calculate_distance(target_height_pixels=None, target_width_pixels=w)
-        assert abs(blended - d_h) < abs(blended - d_w)
+    # --- pose recovery: the reason any of this exists --------------------------
 
-    def test_occlusion_term_pulls_the_blend_toward_width(self, ts):
-        """The occlusion adjustment in isolation: same box, trust on vs off."""
-        h, w = 60, 100
-        d_w = ts._calculate_distance(target_height_pixels=None, target_width_pixels=w)
-        adjusted = self._reference_blend(ts, h, w, self._trust(ts, h, w))
-        unadjusted = self._reference_blend(ts, h, w, 1.0)
-        assert abs(adjusted - d_w) < abs(unadjusted - d_w)
+    POSE_CASES = [
+        ("crouched side-on", 3.5, 3.5),
+        ("crouched head-on", 3.5, 2.0),
+        ("prone side-on", 1.5, 5.0),
+        ("prone head-on", 1.5, 3.5),
+        ("standing head-on", 5.0, 2.0),
+    ]
 
-    def test_squatter_boxes_are_trusted_less(self, ts):
-        """Trust falls monotonically as the box gets wider relative to its height."""
-        trusts = [self._trust(ts, h=h, w=100) for h in (60, 80, 110, 143)]
-        assert trusts == sorted(trusts)
-        assert trusts[-1] == 1.0, "a correctly proportioned box keeps full trust"
+    @pytest.mark.parametrize("name,real_h,real_w", POSE_CASES)
+    def test_recovers_distance_across_poses(self, ts, name, real_h, real_w):
+        """A crouched or prone target is not a shrunken standing one — its real height
+        is 3.5 or 1.5 studs. Assuming 5 is what read them as far away and piled on drop.
+        Screen drop is linear in distance, so these errors are drop errors 1:1."""
+        for d in (40, 80, 150, 300):
+            h, w = self._project(ts, real_h, real_w, d)
+            got = ts._calculate_distance(h, w) / ts.DISTANCE_CALIBRATION_FACTOR
+            assert got == pytest.approx(d, rel=0.12), f"{name} at {d} studs"
 
-    def test_taller_than_expected_is_not_rewarded(self, ts):
-        """Trust clamps at 1.0, so an unusually tall box can't out-weight the width."""
-        assert self._trust(ts, h=300, w=100) == 1.0
+    def test_standing_side_on_reads_slightly_short(self, ts):
+        """Standing side-on (5x3.5) and crouched at ~45 degrees (3.5x2.45) project the
+        same shape, so no estimator can separate them — the priors split the difference.
+        Documented bias, and it errs short, which under-drops rather than over-drops."""
+        h, w = self._project(ts, 5.0, 3.5, 100)
+        got = ts._calculate_distance(h, w) / ts.DISTANCE_CALIBRATION_FACTOR
+        assert 0.88 * 100 < got < 100
+
+    def test_prone_no_longer_reads_as_a_distant_standing_target(self, ts):
+        """The original complaint: prone targets got far too much drop."""
+        h, w = self._project(ts, 1.5, 3.5, 100)
+        as_standing = ts.TARGET_REAL_HEIGHT / (2 * math.tan(self._angulars(ts, h, w)[0] / 2))
+        assert as_standing > 300, "sanity: the naive reading is ~3.3x too far"
+        assert ts._calculate_distance(h, w) / ts.DISTANCE_CALIBRATION_FACTOR < 115
+
+    def test_pose_vote_is_soft_not_a_hard_switch(self, ts):
+        """A hard argmax would snap between poses on a jittery box and make the drop
+        jump. Walking the aspect across the crouched/prone boundary must stay smooth."""
+        seen = []
+        for real_w in np.linspace(3.5, 5.0, 12):
+            av, ah = self._angulars(ts, *self._project(ts, 2.5, real_w, 100))
+            seen.append(ts._pose_dims(av, ah)[0])
+        steps = np.abs(np.diff(seen))
+        assert steps.max() < 0.6, f"pose height jumped {steps.max():.2f} studs in one step"
+
+    # --- trust residual --------------------------------------------------------
+
+    @pytest.mark.parametrize("name,real_h,real_w", POSE_CASES)
+    def test_a_box_matching_a_known_pose_keeps_full_trust(self, ts, name, real_h, real_w):
+        """Trust is a residual: if the pose vote explains the shape, nothing is left
+        to distrust."""
+        h, w = self._project(ts, real_h, real_w, 100)
+        assert max(self._trust(ts, h, w)) == pytest.approx(1.0)
+
+    def test_a_shape_no_pose_explains_loses_trust(self, ts):
+        """Flatter than prone — nothing in POSE_DIMS accounts for it, so the height
+        estimate has to give way."""
+        h, w = self._project(ts, 1.5, 12.0, 100)
+        assert self._trust(ts, h, w)[0] < 1.0
+        assert self._blend_position(ts, h, w) > 0.5
+
+    def test_neither_axis_is_rewarded_for_being_oversized(self, ts):
+        """Both trusts clamp at 1.0 — an off-pose box can only ever lose weight."""
+        for h, w in [(60, 100), (143, 100), (200, 60), (30, 100)]:
+            assert max(self._trust(ts, h, w)) <= 1.0
+
+    def test_blend_never_exceeds_the_shorter_estimate(self, ts):
+        """Pose and occlusion only shrink boxes, so both axis estimates are upper bounds
+        and their mean is too. SOFT_MIN_SLACK caps how far past the shorter one it sits."""
+        for h, w in [(60, 100), (100, 100), (143, 100), (200, 60), (30, 100)]:
+            d_h, d_w = self._axis_distances(ts, h, w)
+            got = ts._calculate_distance(h, w) / ts.DISTANCE_CALIBRATION_FACTOR
+            assert got <= min(d_h, d_w) * ts.SOFT_MIN_SLACK + 1e-9
 
     def test_drop_grows_with_flight_time(self, ts):
         assert ts._calculate_bullet_drop(0.2) > ts._calculate_bullet_drop(0.1)

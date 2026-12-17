@@ -89,6 +89,13 @@ _HSV_S_MIN = 160
 _HSV_S_MAX = 255
 _HSV_V_MIN = 140
 _HSV_V_MAX = 255
+# tracer kernel thresholds, from src/tests/optimize_tracer_hsv.py on data/*tracer_hsv.txt
+_TRACER_HSV_COLOR_CENTER = 159
+_TRACER_HSV_COLOR_RANGE = 42
+_TRACER_HSV_S_MIN = 10
+_TRACER_HSV_S_MAX = 160
+_TRACER_HSV_V_MIN = 173
+_TRACER_HSV_V_MAX = 255
 _HSV_BOX_SIZE = 64  # synthetic detection box side, in base-region pixels
 # 64x64 gives better iou for jittering crosshair detections so better tracker stickiness.
 
@@ -188,15 +195,16 @@ void fused_red_mask_row_suppress(const unsigned char* __restrict__ rgb,
 _FUSED_BLOCK_THREADS = 1024
 
 
-# Whole heuristic_spam path in ONE launch: HSV mask -> row-suppress -> opening
+# Whole heuristic_spam path in ONE multi-block launch: HSV mask -> row-suppress -> opening
 # (erode 2x2 + dilate 3x3) -> 2x stride-2 avgpool -> gaussian-weighted centroid.
-# Only (wsum, wy, wx) crosses back to the host, so the path costs one 24-byte D2H —
-# the centroid divide is done host-side on 3 scalars.
+# Only (wsum, wy, wx) crosses back to the host, so the path costs one 24-byte D2H.
 #
-# Same single-block trick as _FUSED_MASK_SUPPRESS_KERNEL: every stage is a global
-# reduction or stencil over the previous one, so it needs a device-wide barrier
-# between stages; with gridDim.x == 1 a __syncthreads() IS that barrier and no
-# cooperative launch is required. One block = one SM, fine for a fixed 240x240 ROI.
+# Each block owns an HS_TD x HS_TD patch of the density grid and works backwards through the
+# stencils on a shared-memory region with halo (mask rows/cols 4*Y0-5 .. 4*Y0+4*TD+2). Row
+# suppression needs whole-row/col mask sums, so each block recounts the full rows and cols its
+# region touches instead of waiting on a device-wide barrier (cheap at a 240x240 ROI). Block
+# partial sums are reduced by the last block to finish, in block order, so the result is
+# deterministic. The single-block version took ~140us on one SM.
 #
 # The morphology/pooling stages follow torch's exact conventions, since
 # tests/unit/test_hsv_detector.py checks this against a torch reference:
@@ -206,162 +214,158 @@ _FUSED_BLOCK_THREADS = 1024
 #              non-negative, so out-of-range simply doesn't participate.
 #   avgpool  = AvgPool2d(k=3,s=2,p=1) with count_include_pad=True: sum of the
 #              in-range neighbours divided by 9 REGARDLESS of padding.
-# Centroid accumulates in double so 3600 terms in a fixed tree order stay stable
-# against a pairwise float32 sum.
+_HS_TD = 10
+_HS_THREADS = 512
 _FUSED_PIPELINE_KERNEL = cp.RawKernel(r"""
+#define TD %(td)d
+#define MR (4 * TD + 6)
+#define ER (4 * TD + 5)
+#define OR (4 * TD + 3)
+#define R1 (2 * TD + 1)
+
+__device__ __forceinline__ unsigned char hsv_mask(const unsigned char* rgb, int y, int x, int pitch,
+                                                  int color_center, int color_range,
+                                                  int s_min, int v_min, int s_max, int v_max) {
+    int base = (y * pitch + x) * 3;
+    unsigned char r = rgb[base + 0];
+    unsigned char g = rgb[base + 1];
+    unsigned char b = rgb[base + 2];
+    unsigned char mx = r > g ? r : g; if (b > mx) mx = b;
+    unsigned char mn = r < g ? r : g; if (b < mn) mn = b;
+    int v = mx;
+    if (v < v_min || v > v_max) return 0;
+    int diff = mx - mn;
+    int s = (mx == 0) ? 0 : (diff * 255) / mx;
+    if (s < s_min || s > s_max || diff == 0) return 0;
+    int h;
+    if (mx == r)       h = (30 * (g - b)) / diff;
+    else if (mx == g)  h = 60 + (30 * (b - r)) / diff;
+    else               h = 120 + (30 * (r - g)) / diff;
+    if (h < 0) h += 180;
+    int d = h - color_center;
+    if (d < 0) d = -d;
+    if (d > 90) d = 180 - d;
+    return (2 * d <= color_range) ? 1 : 0;
+}
+
 extern "C" __global__
 void hsv_crosshair_pipeline(const unsigned char* __restrict__ rgb,
-                            unsigned char* __restrict__ mask,
-                            unsigned char* __restrict__ eroded,
-                            unsigned char* __restrict__ opened,
-                            float* __restrict__ d1,
-                            float* __restrict__ d2,
                             const float* __restrict__ weights,
+                            double* __restrict__ partials,
+                            unsigned int* __restrict__ ticket,
                             double* __restrict__ out,
                             const int H, const int W,
                             const int H1, const int W1,
                             const int H2, const int W2,
-                            const int src_pitch_px,
-                            const int color_center,
-                            const int color_range,
-                            const int s_min,
-                            const int v_min,
-                            const int s_max,
-                            const int v_max,
+                            const int pitch,
+                            const int color_center, const int color_range,
+                            const int s_min, const int v_min, const int s_max, const int v_max,
                             const float ratio) {
-    // doubles first so the int arrays that follow can't break 8-byte alignment
-    extern __shared__ double smem[];
-    double* warp_acc = smem;          // 3 * 32 doubles
-    int* row_sum = (int*)(smem + 96); // H ints
-    int* col_sum = row_sum + H;       // W ints
+    __shared__ int rs[MR], cs[MR];
+    __shared__ unsigned char m[MR * MR];
+    __shared__ unsigned char e[ER * ER];
+    __shared__ unsigned char o[OR * OR];
+    __shared__ float d1[R1 * R1];
+    __shared__ double warp_acc[3 * 32];
+    __shared__ bool is_last;
 
-    const int n = H * W;
-    const int tid = threadIdx.x;
-    const int nthreads = blockDim.x;
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const int Y0 = blockIdx.y * TD, X0 = blockIdx.x * TD;
+    const int my0 = 4 * Y0 - 5, mx0 = 4 * X0 - 5;   // mask region origin
+    const int ey0 = my0 + 1, ex0 = mx0 + 1;         // eroded
+    const int oy0 = my0 + 2, ox0 = mx0 + 2;         // opened
+    const int r1y0 = 2 * Y0 - 1, r1x0 = 2 * X0 - 1; // d1
 
-    for (int i = tid; i < H + W; i += nthreads) row_sum[i] = 0;
+    for (int i = tid; i < MR; i += nt) { rs[i] = 0; cs[i] = 0; }
     __syncthreads();
 
-    // --- A: per-pixel HSV mask + row/col sums of the pre-suppression mask ---
-    for (int i = tid; i < n; i += nthreads) {
-        int y = i / W;
-        int x = i - y * W;
-        int base = (y * src_pitch_px + x) * 3;
-        unsigned char r = rgb[base + 0];
-        unsigned char g = rgb[base + 1];
-        unsigned char b = rgb[base + 2];
+    // full-line mask sums for the rows/cols this region touches
+    for (int i = tid; i < MR * W; i += nt) {
+        int r = i / W, x = i - r * W, y = my0 + r;
+        if (y >= 0 && y < H && hsv_mask(rgb, y, x, pitch, color_center, color_range, s_min, v_min, s_max, v_max))
+            atomicAdd(&rs[r], 1);
+    }
+    for (int i = tid; i < MR * H; i += nt) {
+        int c = i / H, y = i - c * H, x = mx0 + c;
+        if (x >= 0 && x < W && hsv_mask(rgb, y, x, pitch, color_center, color_range, s_min, v_min, s_max, v_max))
+            atomicAdd(&cs[c], 1);
+    }
+    __syncthreads();
 
-        unsigned char mx = r > g ? r : g; if (b > mx) mx = b;
-        unsigned char mn = r < g ? r : g; if (b < mn) mn = b;
+    // suppressed mask over the region; out of image = 0
+    for (int i = tid; i < MR * MR; i += nt) {
+        int r = i / MR, c = i - r * MR, y = my0 + r, x = mx0 + c;
+        unsigned char v = 0;
+        if (y >= 0 && y < H && x >= 0 && x < W) {
+            v = hsv_mask(rgb, y, x, pitch, color_center, color_range, s_min, v_min, s_max, v_max);
+            if (v && (float)rs[r] > ratio * (float)cs[c]) v = 0;
+        }
+        m[i] = v;
+    }
+    __syncthreads();
 
-        unsigned char m = 0;
-        int v = mx;
-        if (v >= v_min && v <= v_max) {
-            int diff = mx - mn;
-            int s = (mx == 0) ? 0 : (diff * 255) / mx;
-            if (s >= s_min && s <= s_max && diff != 0) {
-                int h;
-                if (mx == r)       h = (30 * (g - b)) / diff;
-                else if (mx == g)  h = 60 + (30 * (b - r)) / diff;
-                else               h = 120 + (30 * (r - g)) / diff;
-                if (h < 0) h += 180;
-                int d = h - color_center;
-                if (d < 0) d = -d;
-                if (d > 90) d = 180 - d;
-                m = (2 * d <= color_range) ? 1 : 0;
+    // erosion, 2x2 anchored bottom-right, zero-padded at y == 0 / x == 0; out of image = 0
+    for (int i = tid; i < ER * ER; i += nt) {
+        int r = i / ER, c = i - r * ER, y = ey0 + r, x = ex0 + c;
+        unsigned char v = 0;
+        if (y >= 1 && y < H && x >= 1 && x < W) {
+            int mi = (r + 1) * MR + (c + 1);
+            v = m[mi] && m[mi - 1] && m[mi - MR] && m[mi - MR - 1];
+        }
+        e[i] = v;
+    }
+    __syncthreads();
+
+    // dilation, 3x3; out-of-range eroded entries are 0 so they never contribute
+    for (int i = tid; i < OR * OR; i += nt) {
+        int r = i / OR, c = i - r * OR, y = oy0 + r, x = ox0 + c;
+        unsigned char v = 0;
+        if (y >= 0 && y < H && x >= 0 && x < W) {
+            for (int dy = 0; dy < 3 && !v; ++dy)
+                for (int dx = 0; dx < 3; ++dx)
+                    if (e[(r + dy) * ER + (c + dx)]) { v = 1; break; }
+        }
+        o[i] = v;
+    }
+    __syncthreads();
+
+    // avgpool k=3 s=2 p=1 -> d1
+    for (int i = tid; i < R1 * R1; i += nt) {
+        int r = i / R1, c = i - r * R1, oy = r1y0 + r, ox = r1x0 + c;
+        float v = 0.0f;
+        if (oy >= 0 && oy < H1 && ox >= 0 && ox < W1) {
+            int acc = 0;
+            for (int ky = 0; ky < 3; ++ky) {
+                int yy = oy * 2 - 1 + ky;
+                if (yy < 0 || yy >= H) continue;
+                for (int kx = 0; kx < 3; ++kx) {
+                    int xx = ox * 2 - 1 + kx;
+                    if (xx < 0 || xx >= W) continue;
+                    acc += o[(yy - oy0) * OR + (xx - ox0)];
+                }
             }
+            v = (float)acc / 9.0f;
         }
-        mask[i] = m;
-        if (m) { atomicAdd(&row_sum[y], 1); atomicAdd(&col_sum[x], 1); }
+        d1[i] = v;
     }
     __syncthreads();
 
-    // --- B: row suppression (kills wide-thin nametag bars) ---
-    for (int i = tid; i < n; i += nthreads) {
-        if (mask[i]) {
-            int y = i / W;
-            int x = i - y * W;
-            if ((float)row_sum[y] > ratio * (float)col_sum[x]) mask[i] = 0;
-        }
-    }
-    __syncthreads();
-
-    // --- C: erosion, 2x2 anchored bottom-right, zero-padded ---
-    for (int i = tid; i < n; i += nthreads) {
-        int y = i / W;
-        int x = i - y * W;
-        unsigned char m = mask[i];
-        if (y == 0 || x == 0) {
-            m = 0;  // the zero pad guarantees a 0 inside the window
-        } else {
-            if (!mask[(y - 1) * W + (x - 1)]) m = 0;
-            if (!mask[(y - 1) * W + x])       m = 0;
-            if (!mask[y * W + (x - 1)])       m = 0;
-        }
-        eroded[i] = m;
-    }
-    __syncthreads();
-
-    // --- D: dilation, 3x3 same-pad ---
-    for (int i = tid; i < n; i += nthreads) {
-        int y = i / W;
-        int x = i - y * W;
-        unsigned char m = 0;
-        for (int dy = -1; dy <= 1 && !m; ++dy) {
-            int yy = y + dy;
-            if (yy < 0 || yy >= H) continue;
-            for (int dx = -1; dx <= 1; ++dx) {
-                int xx = x + dx;
-                if (xx < 0 || xx >= W) continue;
-                if (eroded[yy * W + xx]) { m = 1; break; }
-            }
-        }
-        opened[i] = m;
-    }
-    __syncthreads();
-
-    // --- E: avgpool k=3 s=2 p=1 -> (H1, W1) ---
-    for (int i = tid; i < H1 * W1; i += nthreads) {
-        int oy = i / W1;
-        int ox = i - oy * W1;
-        int acc = 0;
-        for (int ky = 0; ky < 3; ++ky) {
-            int yy = oy * 2 - 1 + ky;
-            if (yy < 0 || yy >= H) continue;
-            for (int kx = 0; kx < 3; ++kx) {
-                int xx = ox * 2 - 1 + kx;
-                if (xx < 0 || xx >= W) continue;
-                acc += opened[yy * W + xx];
-            }
-        }
-        d1[i] = (float)acc / 9.0f;
-    }
-    __syncthreads();
-
-    // --- F: avgpool again -> (H2, W2) ---
-    for (int i = tid; i < H2 * W2; i += nthreads) {
-        int oy = i / W2;
-        int ox = i - oy * W2;
+    // avgpool again -> d2, weighted by the gaussian, summed into this block's partials
+    double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+    for (int i = tid; i < TD * TD; i += nt) {
+        int ty = i / TD, tx = i - ty * TD, y = Y0 + ty, x = X0 + tx;
+        if (y >= H2 || x >= W2) continue;
         float acc = 0.0f;
         for (int ky = 0; ky < 3; ++ky) {
-            int yy = oy * 2 - 1 + ky;
+            int yy = y * 2 - 1 + ky;
             if (yy < 0 || yy >= H1) continue;
             for (int kx = 0; kx < 3; ++kx) {
-                int xx = ox * 2 - 1 + kx;
+                int xx = x * 2 - 1 + kx;
                 if (xx < 0 || xx >= W1) continue;
-                acc += d1[yy * W1 + xx];
+                acc += d1[(yy - r1y0) * R1 + (xx - r1x0)];
             }
         }
-        d2[i] = acc / 9.0f;
-    }
-    __syncthreads();
-
-    // --- G: gaussian-weighted centroid over the density map ---
-    double a0 = 0.0, a1 = 0.0, a2 = 0.0;
-    for (int i = tid; i < H2 * W2; i += nthreads) {
-        int y = i / W2;
-        int x = i - y * W2;
-        double v = (double)weights[i] * (double)d2[i];
+        double v = (double)weights[y * W2 + x] * (double)(acc / 9.0f);
         a0 += v;
         a1 += v * (double)y;
         a2 += v * (double)x;
@@ -371,31 +375,30 @@ void hsv_crosshair_pipeline(const unsigned char* __restrict__ rgb,
         a1 += __shfl_down_sync(0xffffffff, a1, off);
         a2 += __shfl_down_sync(0xffffffff, a2, off);
     }
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    if (lane == 0) {
-        warp_acc[warp] = a0;
-        warp_acc[32 + warp] = a1;
-        warp_acc[64 + warp] = a2;
-    }
+    int warp = tid >> 5, lane = tid & 31, nwarps = nt >> 5;
+    if (lane == 0) { warp_acc[warp] = a0; warp_acc[32 + warp] = a1; warp_acc[64 + warp] = a2; }
     __syncthreads();
 
-    if (tid < 32) {
-        int nwarps = nthreads >> 5;
-        double b0 = (tid < nwarps) ? warp_acc[tid] : 0.0;
-        double b1 = (tid < nwarps) ? warp_acc[32 + tid] : 0.0;
-        double b2 = (tid < nwarps) ? warp_acc[64 + tid] : 0.0;
-        for (int off = 16; off > 0; off >>= 1) {
-            b0 += __shfl_down_sync(0xffffffff, b0, off);
-            b1 += __shfl_down_sync(0xffffffff, b1, off);
-            b2 += __shfl_down_sync(0xffffffff, b2, off);
-        }
-        if (tid == 0) { out[0] = b0; out[1] = b1; out[2] = b2; }
+    const int nblocks = gridDim.x * gridDim.y, bid = blockIdx.y * gridDim.x + blockIdx.x;
+    if (tid == 0) {
+        double b0 = 0.0, b1 = 0.0, b2 = 0.0;
+        for (int w = 0; w < nwarps; ++w) { b0 += warp_acc[w]; b1 += warp_acc[32 + w]; b2 += warp_acc[64 + w]; }
+        partials[bid * 3] = b0; partials[bid * 3 + 1] = b1; partials[bid * 3 + 2] = b2;
+        __threadfence();
+        is_last = atomicAdd(ticket, 1) == nblocks - 1;
     }
+    __syncthreads();
+    if (!is_last || tid != 0) return;
+    __threadfence();
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+    for (int b = 0; b < nblocks; ++b) {
+        s0 += __ldcg(partials + b * 3); s1 += __ldcg(partials + b * 3 + 1); s2 += __ldcg(partials + b * 3 + 2);
+    }
+    out[0] = s0; out[1] = s1; out[2] = s2;
+    *ticket = 0;
 }
-""", "hsv_crosshair_pipeline")
+""" % {"td": _HS_TD}, "hsv_crosshair_pipeline")
 
-_WARP_ACC_DOUBLES = 96  # 3 accumulators x 32 warps
 
 
 def fused_red_mask_suppress(rgb_gpu: cp.ndarray, color_center: int, color_range: int,
@@ -481,6 +484,7 @@ class HSVCrosshairDetector:
     """
 
     VOTING_SCHEMES = ("simple", "weighted_center", "connected", "heuristic_spam")
+    KERNELS = ("red_dot", "tracer")
 
     def __init__(
         self,
@@ -488,11 +492,24 @@ class HSVCrosshairDetector:
         crosshair_cls_id: int,
         frame_hw: tuple[int, int],
         center_crop_hw: tuple[int, int] | None = None,
+        kernel: str = "red_dot",
     ):
         if voting_scheme not in self.VOTING_SCHEMES:
             raise ValueError(
                 f"Invalid voting_scheme: {voting_scheme!r}. Must be one of {list(self.VOTING_SCHEMES)}."
             )
+        if kernel not in self.KERNELS:
+            raise ValueError(f"Invalid kernel: {kernel!r}. Must be one of {list(self.KERNELS)}.")
+        # heuristic_spam's row-suppression + opening erase thin tracer streaks
+        if kernel == "tracer" and voting_scheme == "heuristic_spam":
+            raise ValueError("kernel 'tracer' is incompatible with voting_scheme 'heuristic_spam'.")
+        self.tracer_mode = kernel == "tracer"
+        if self.tracer_mode:
+            self._hsv = (_TRACER_HSV_COLOR_CENTER, _TRACER_HSV_COLOR_RANGE,
+                         _TRACER_HSV_S_MIN, _TRACER_HSV_V_MIN, _TRACER_HSV_S_MAX, _TRACER_HSV_V_MAX)
+        else:
+            self._hsv = (_HSV_COLOR_CENTER, _HSV_COLOR_RANGE,
+                         _HSV_S_MIN, _HSV_V_MIN, _HSV_S_MAX, _HSV_V_MAX)
         self.voting_scheme = voting_scheme
         self.crosshair_cls_id = int(crosshair_cls_id)
         self.frame_h, self.frame_w = int(frame_hw[0]), int(frame_hw[1])
@@ -529,6 +546,9 @@ class HSVCrosshairDetector:
             )
         if voting_scheme == "heuristic_spam":
             self._init_heuristic_spam_buffers()
+        if self.tracer_mode:
+            # top row / left col stay False: zero padding of the 2x2 erosion
+            self._erode_buf = cp.zeros((self.roi_h, self.roi_w), dtype=cp.bool_)
 
     # --- buffer init ----------------------------------------------------------
 
@@ -569,35 +589,33 @@ class HSVCrosshairDetector:
         )
         self._hs_weights = cp.ascontiguousarray(self._hs_weights)
 
-        # single-block kernel: shared row/col sums + the reduction accumulators must fit
-        # one block's smem, and the launch needs a full 1024-thread block. trivially true
-        # at 240x240 (2.7 KB); the asserts catch a future full-frame ROI before it
-        # silently breaks.
-        dev_attrs = cp.cuda.Device().attributes
-        self._hs_shared_bytes = _WARP_ACC_DOUBLES * 8 + (self.roi_h + self.roi_w) * 4
-        assert self._hs_shared_bytes <= dev_attrs['MaxSharedMemoryPerBlock'], (
-            f"ROI {self.roi_h}x{self.roi_w} needs {self._hs_shared_bytes} B shared mem, "
-            f"device block limit is {dev_attrs['MaxSharedMemoryPerBlock']} B"
-        )
-        assert dev_attrs['MaxThreadsPerBlock'] >= _FUSED_BLOCK_THREADS
-
-        # every intermediate is pre-allocated and fully consumed within one launch.
+        tiles_y = (self._hs_dh + _HS_TD - 1) // _HS_TD
+        tiles_x = (self._hs_dw + _HS_TD - 1) // _HS_TD
+        self._hs_grid = (tiles_x, tiles_y)
+        self._hs_partials = cp.empty(tiles_x * tiles_y * 3, dtype=cp.float64)
+        # zeroed once here; the kernel's last block resets it after each launch
+        self._hs_ticket = cp.zeros(1, dtype=cp.uint32)
+        # only used by _fused_mask_suppress (debug / perf comparison), not the pipeline kernel
         self._hs_mask_buf = cp.empty((self.roi_h, self.roi_w), dtype=cp.uint8)
-        self._hs_eroded = cp.empty((self.roi_h, self.roi_w), dtype=cp.uint8)
-        self._hs_opened = cp.empty((self.roi_h, self.roi_w), dtype=cp.uint8)
-        self._hs_d1 = cp.empty((h1, w1), dtype=cp.float32)
-        self._hs_d2 = cp.empty((self._hs_dh, self._hs_dw), dtype=cp.float32)
         # (weighted mass, weighted sum of y, weighted sum of x) — the only thing that
         # crosses back to the host, in one 24-byte copy.
         self._hs_out = cp.empty(3, dtype=cp.float64)
 
     # --- per-scheme processing (RGB ROI in, ROI-local (cy, cx) or None out) ----
 
-    @staticmethod
-    def _red_mask(roi: cp.ndarray) -> cp.ndarray:
-        return cupy_red_mask(roi, color_center=_HSV_COLOR_CENTER, color_range=_HSV_COLOR_RANGE,
-                             s_min=_HSV_S_MIN, s_max=_HSV_S_MAX,
-                             v_min=_HSV_V_MIN, v_max=_HSV_V_MAX)
+    def _red_mask(self, roi: cp.ndarray) -> cp.ndarray:
+        c, r, s_min, v_min, s_max, v_max = self._hsv
+        mask = cupy_red_mask(roi, color_center=c, color_range=r,
+                             s_min=s_min, s_max=s_max, v_min=v_min, v_max=v_max)
+        return self._erode_2x2(mask) if self.tracer_mode else mask
+
+    # far tracers render ~1px thin and get eroded away; close ones are thicker and survive
+    def _erode_2x2(self, m: cp.ndarray) -> cp.ndarray:
+        e = self._erode_buf[1:, 1:]
+        cp.logical_and(m[1:, 1:], m[:-1, 1:], out=e)
+        cp.logical_and(e, m[1:, :-1], out=e)
+        cp.logical_and(e, m[:-1, :-1], out=e)
+        return self._erode_buf
 
     def _process_simple(self, roi: cp.ndarray):
         return self._vote_simple(self._red_mask(roi))
@@ -631,26 +649,22 @@ class HSVCrosshairDetector:
             pitch = int(roi.shape[1])
 
         _FUSED_PIPELINE_KERNEL(
-            (1,), (_FUSED_BLOCK_THREADS,),
-            (src, self._hs_mask_buf, self._hs_eroded, self._hs_opened,
-             self._hs_d1, self._hs_d2, self._hs_weights, self._hs_out,
+            self._hs_grid, (_HS_THREADS,),
+            (src, self._hs_weights, self._hs_partials, self._hs_ticket, self._hs_out,
              np.int32(self.roi_h), np.int32(self.roi_w),
              np.int32(self._hs_h1), np.int32(self._hs_w1),
              np.int32(self._hs_dh), np.int32(self._hs_dw),
              np.int32(pitch),
-             np.int32(_HSV_COLOR_CENTER), np.int32(_HSV_COLOR_RANGE),
-             np.int32(_HSV_S_MIN), np.int32(_HSV_V_MIN),
-             np.int32(_HSV_S_MAX), np.int32(_HSV_V_MAX),
+             *(np.int32(x) for x in self._hsv),
              np.float32(_HS_RATIO_THRESHOLD)),
-            shared_mem=self._hs_shared_bytes,
         )
 
     def _fused_mask_suppress(self, roi: cp.ndarray) -> cp.ndarray:
         """One-launch fused HSV red-mask + row-suppression into the pre-allocated
         buffer. Device limits were asserted once at init, so skip per-call checks."""
+        c, r, s_min, v_min, s_max, v_max = self._hsv
         return fused_red_mask_suppress(
-            roi, _HSV_COLOR_CENTER, _HSV_COLOR_RANGE,
-            s_min=_HSV_S_MIN, v_min=_HSV_V_MIN, s_max=_HSV_S_MAX, v_max=_HSV_V_MAX,
+            roi, c, r, s_min=s_min, v_min=v_min, s_max=s_max, v_max=v_max,
             ratio=_HS_RATIO_THRESHOLD, out=self._hs_mask_buf, validate_device=False,
         )
 
