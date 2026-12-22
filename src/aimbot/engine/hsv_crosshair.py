@@ -708,6 +708,34 @@ class HSVCrosshairDetector:
 
     # --- public entry point ---------------------------------------------------
 
+    def _crop(self, rgb_frame_gpu: cp.ndarray) -> cp.ndarray:
+        if self.center_crop_hw:
+            return rgb_frame_gpu[self._y0:self._y0 + self.roi_h, self._x0:self._x0 + self.roi_w]
+        return rgb_frame_gpu
+
+    # begin/finish split detect() so the launch can overlap other GPU work; only heuristic_spam is
+    # single-launch, the other schemes just run detect() in finish()
+    def begin(self, rgb_frame_gpu: cp.ndarray, ready: cp.cuda.Event) -> None:
+        if self.voting_scheme != "heuristic_spam":
+            self._pending_frame = rgb_frame_gpu
+            return
+        self._pending_frame = None
+        if getattr(self, "_stream", None) is None:
+            self._stream = cp.cuda.Stream(non_blocking=True)
+        self._stream.wait_event(ready)
+        with self._stream:
+            self._launch_pipeline(self._crop(rgb_frame_gpu))
+
+    def finish(self) -> np.ndarray:
+        if self._pending_frame is not None:
+            frame, self._pending_frame = self._pending_frame, None
+            return self.detect(frame)
+        with self._stream:
+            wsum, wy, wx = self._hs_out.get()
+        if wsum <= 0.0:
+            return np.empty((0, 6), dtype=np.float32)
+        return self._row(((wy / wsum) * self._hs_stride_y, (wx / wsum) * self._hs_stride_x))
+
     def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
         """
         rgb_frame_gpu: (H, W, 3) cp.uint8 RGB (raw frame from betterercam),
@@ -716,12 +744,9 @@ class HSVCrosshairDetector:
         Returns (1, 6) np.float32 [x1, y1, x2, y2, conf, cls] in base-region xyxy
         coords if a centroid is found, else (0, 6) empty array.
         """
-        if self.center_crop_hw:
-            roi = rgb_frame_gpu[self._y0:self._y0 + self.roi_h, self._x0:self._x0 + self.roi_w]
-        else:
-            roi = rgb_frame_gpu
+        return self._row(self._process(self._crop(rgb_frame_gpu)))
 
-        vote = self._process(roi)
+    def _row(self, vote) -> np.ndarray:
         if vote is None:
             return np.empty((0, 6), dtype=np.float32)
 

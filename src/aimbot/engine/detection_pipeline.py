@@ -130,8 +130,11 @@ class DetectionPipeline:
 
         Returns (dets_for_tracker, bypass_crosshair_rows) — see class docstring.
         """
+        # hsv kernels only need the frame, so they wait on this rather than on the detector
+        self._hsv_ready = cp.cuda.get_current_stream().record() if self.hsv_detector is not None else None
         # SR needs cupy/TRT. fall back to wrapper API for .pt base.
         if self.base_model.model_ext != ".engine":
+            self._begin_hsv(frame)
             model_dets = self.base_model.inference(src=frame)
         else:
             model_dets = cp.asnumpy(self._run_engine_path(frame, ads, locked, locked_lifetime))
@@ -141,7 +144,7 @@ class DetectionPipeline:
     # --- engine-path branches -------------------------------------------------
 
     def _run_engine_path(self, frame: cp.ndarray, ads: bool, locked: np.ndarray | None,
-                         locked_lifetime: int) -> cp.ndarray:
+                         locked_lifetime: int) -> cp.ndarray | np.ndarray:
         preprocessed = self.base_model._preprocess_cp(frame)  # (1, 3, H, W) cp.float32
 
         if ads and locked is not None:
@@ -155,17 +158,18 @@ class DetectionPipeline:
             if locked_lifetime == 0:
                 # fresh large lock (or sr disabled). target's already easy; skip SR.
                 log("base only", level="DEBUG")
-                return self.base_model.model.inference_cp(preprocessed)
+                return self.base_model.model.inference_np(preprocessed, lambda: self._begin_hsv(frame))
             # large stale lock or sr hysteresis expired -> fall through to scan path.
 
         # default: base [+ scan_sr] union NMS. both arms NMS internally; this catches
         # between-model dups. cheap.
         log("base + scan_sr", level="DEBUG")
+        if self.scan_sr is None:
+            return self.base_model.model.inference_np(preprocessed, lambda: self._begin_hsv(frame))
         base_res = self.base_model.model.inference_cp(preprocessed)
-        if self.scan_sr is not None:  # deprecated, planned to return
-            sr_res = self.scan_sr.inference_cp(preprocessed)[0]  # strip batch dim
-            if sr_res.shape[0]:
-                base_res = self._union_nms(cp.concatenate([base_res, sr_res], axis=0))
+        sr_res = self.scan_sr.inference_cp(preprocessed)[0]  # deprecated, planned to return. strip batch dim
+        if sr_res.shape[0]:
+            base_res = self._union_nms(cp.concatenate([base_res, sr_res], axis=0))
         return base_res
 
     # --- crosshair routing ----------------------------------------------------
@@ -185,7 +189,8 @@ class DetectionPipeline:
 
         bypass_rows = _EMPTY_DETS
         if self.hsv_detector is not None:
-            hsv_row = self.hsv_detector.detect(frame_rgb_gpu)
+            self._begin_hsv(frame_rgb_gpu)
+            hsv_row = self.hsv_detector.finish()
             if hsv_row.shape[0]:
                 if self.hsv_bypass_tracker:
                     bypass_rows = hsv_row
@@ -195,6 +200,13 @@ class DetectionPipeline:
         return model_dets, bypass_rows
 
     # --- helpers --------------------------------------------------------------
+
+    _hsv_ready = None
+
+    def _begin_hsv(self, frame: cp.ndarray) -> None:
+        if self._hsv_ready is not None:
+            self.hsv_detector.begin(frame, self._hsv_ready)
+            self._hsv_ready = None
 
     def _union_nms(self, dets: cp.ndarray) -> cp.ndarray:
         """Class-aware NMS over a concatenation of detections from multiple models.

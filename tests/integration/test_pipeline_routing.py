@@ -45,6 +45,12 @@ class StubModel:
         self.last_input = src
         return self.out
 
+    def inference_np(self, src, before_wait=None):
+        out = cp.asnumpy(self.inference_cp(src))
+        if before_wait is not None:
+            before_wait()
+        return out
+
 
 class StubSR:
     """Stands in for SRModel. Callable, and owns its own crop/threshold geometry."""
@@ -196,7 +202,8 @@ class TestCrosshairRouting:
         p = make_pipeline([])
         p.hsv_bypass_tracker = bypass
         p.cfg["targeting_settings"]["model_predict_crosshair"] = model_predicts
-        p.hsv_detector = type("D", (), {"detect": staticmethod(lambda f: hsv_row)})()
+        p.hsv_detector = type("D", (), {"begin": staticmethod(lambda f, ready: None),
+                                        "finish": staticmethod(lambda: hsv_row)})()
         return p
 
     def test_model_crosshair_rows_dropped_when_disabled(self):

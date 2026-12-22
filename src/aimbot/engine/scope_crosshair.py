@@ -231,15 +231,29 @@ class ScopeCrosshairDetector:
         cx, cy, fx, fy, found = self._out.get()
         return (cx, cy) if found else None, (fx, fy)
 
-    def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
-        roi = rgb_frame_gpu[self._y0:self._y0 + self.roi, self._x0:self._x0 + self.roi]
-        pt, _ = self.process_roi(roi)
-        if pt is None:
+    def _crop(self, rgb_frame_gpu: cp.ndarray) -> cp.ndarray:
+        return rgb_frame_gpu[self._y0:self._y0 + self.roi, self._x0:self._x0 + self.roi]
+
+    def _row(self, cx, cy, found) -> np.ndarray:
+        if not found:
             return np.empty((0, 6), dtype=np.float32)
-        cx, cy = pt[0] + self._x0, pt[1] + self._y0
-        half = _HSV_BOX_SIZE / 2
-        return np.array([[cx - half, cy - half, cx + half, cy + half,
-                          1.0, float(self.crosshair_cls_id)]], dtype=np.float32)
+        return _box_row(cx + self._x0, cy + self._y0, self.crosshair_cls_id)
+
+    def begin(self, rgb_frame_gpu: cp.ndarray, ready: cp.cuda.Event) -> None:
+        if getattr(self, "_stream", None) is None:
+            self._stream = cp.cuda.Stream(non_blocking=True)
+        self._stream.wait_event(ready)
+        with self._stream:
+            self.launch(self._crop(rgb_frame_gpu))
+
+    def finish(self) -> np.ndarray:
+        with self._stream:
+            cx, cy, _, _, found = self._out.get()
+        return self._row(cx, cy, found)
+
+    def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
+        pt, _ = self.process_roi(self._crop(rgb_frame_gpu))
+        return self._row(*(pt or (0.0, 0.0)), pt is not None)
 
 
 
@@ -263,22 +277,26 @@ class ScopeRedDotDetector:
         self._s_red = cp.cuda.Stream(non_blocking=True)
         self._s_scope = cp.cuda.Stream(non_blocking=True)
 
-    def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
-        red, scope = self.red, self.scope
-        main = cp.cuda.get_current_stream()
-        ready = main.record()
+    def begin(self, rgb_frame_gpu: cp.ndarray, ready: cp.cuda.Event) -> None:
         self._s_red.wait_event(ready)
         self._s_scope.wait_event(ready)
         with self._s_red:
-            red._launch_pipeline(rgb_frame_gpu[red._y0:red._y0 + red.roi_h, red._x0:red._x0 + red.roi_w])
+            self.red._launch_pipeline(self.red._crop(rgb_frame_gpu))
         with self._s_scope:
-            scope.launch(rgb_frame_gpu[scope._y0:scope._y0 + scope.roi, scope._x0:scope._x0 + scope.roi])
-        main.wait_event(self._s_red.record())
-        main.wait_event(self._s_scope.record())
-        wsum, wy, wx, cx, cy, _, _, found = self._out.get()
+            self.scope.launch(self.scope._crop(rgb_frame_gpu))
+
+    def finish(self) -> np.ndarray:
+        red, scope = self.red, self.scope
+        self._s_red.wait_event(self._s_scope.record())
+        with self._s_red:
+            wsum, wy, wx, cx, cy, _, _, found = self._out.get()
         if found:
-            return _box_row(cx + scope._x0, cy + scope._y0, self.crosshair_cls_id)
+            return scope._row(cx, cy, found)
         if wsum > 0.0:
             return _box_row((wx / wsum) * red._hs_stride_x + red._x0,
                             (wy / wsum) * red._hs_stride_y + red._y0, self.crosshair_cls_id)
         return np.empty((0, 6), dtype=np.float32)
+
+    def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
+        self.begin(rgb_frame_gpu, cp.cuda.get_current_stream().record())
+        return self.finish()

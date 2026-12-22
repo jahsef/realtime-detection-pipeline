@@ -64,7 +64,7 @@ class Model:
 
         if self.model_ext == '.engine':
             #Torch/CuPy/.... array of results (n,[x1,y1,x2,y2,conf,cls_id]) where n is bounding box index
-            results = cp.asnumpy(self.model.inference_cp(self._preprocess_cp(src)))
+            results = self.model.inference_np(self._preprocess_cp(src))
         elif self.model_ext == '.pt':
             # ultralytics returns list[Results]; .boxes.data is (n, 6) [x1,y1,x2,y2,conf,cls]
             results = self._inference_torch(self._preprocess_torch(src))[0].boxes.data.cpu().numpy()
@@ -77,7 +77,12 @@ class Model:
         assert frame.dtype == cp.uint8 and frame.ndim == 3 and frame.shape[2] == 3
         H, W, _ = frame.shape
         src = cp.ascontiguousarray(frame)  # no-op if already contiguous
-        out = cp.empty((1, 3, H, W), dtype=cp.float32)
+        engine_in = getattr(getattr(self, 'model', None), 'input_buffer', None)
+        # writing straight into the engine's graph-bound input skips a 4.9 MB copy
+        if engine_in is not None and engine_in.shape == (1, 3, H, W) and engine_in.dtype == cp.float32:
+            out = engine_in
+        else:
+            out = cp.empty((1, 3, H, W), dtype=cp.float32)
         block = (32, 8, 1)
         grid = ((W + block[0] - 1) // block[0],
                 (H + block[1] - 1) // block[1],

@@ -51,8 +51,8 @@
     },
     "sensitivity_settings": {
         "max_deltas": 256,
-        "overall_sens": 0.45,
-        "sens_scaling": 0.33,
+        "overall_sens": 0.33,
+        "sens_scaling": 0.10,
         "jitter_strength": 0.00,
         "overshoot_strength": 0.00,
         "overshoot_chance": 0.00
@@ -75,8 +75,8 @@
         "predict_drop": true,
         "lead_target": false,
         "prioritize_oldest": true,
-        "zoom": 2,
-        "projectile_velocity": 2849.0,
+        "zoom": 1.25,
+        "projectile_velocity": 2000.0,
         "zoom_interpolation_frames": 69,
         "base_head_offset": 0.35,
         "min_frames_to_target": 0
