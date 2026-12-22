@@ -1,8 +1,7 @@
 import threading
 import time
 
-import win32api
-import win32con
+from ._backend import win32api, win32con
 import random
 import math
 from ..utils.utils import log

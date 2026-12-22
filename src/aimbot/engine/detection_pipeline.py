@@ -3,7 +3,6 @@ from pathlib import Path
 import cupy as cp
 import numpy as np
 import torch
-from sr import SRModel
 
 from . import model
 from .hsv_crosshair import HSVCrosshairDetector
@@ -78,7 +77,7 @@ class DetectionPipeline:
 
     # --- init helpers ---------------------------------------------------------
 
-    def _load_sr_model(self, cfg_path) -> SRModel | None:
+    def _load_sr_model(self, cfg_path) -> "SRModel | None":
         """The SR artifact from src.sr.export. It owns its own crop size, scale and
         box-routing threshold, so nothing here re-specifies them."""
         if not cfg_path:
@@ -88,6 +87,7 @@ class DetectionPipeline:
         if not sr_path.exists():
             log(f"sr model missing at {sr_path} — disabling", "WARNING")
             return None
+        from sr import SRModel  # only needed when an sr model is configured
         sr = SRModel.load(sr_path)
         if sr.kind != "engine":
             log(f"sr model at {sr_path} is {sr.kind!r}, needs 'engine' — disabling", "WARNING")

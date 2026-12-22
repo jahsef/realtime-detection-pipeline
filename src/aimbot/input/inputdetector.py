@@ -1,7 +1,6 @@
 import threading
 
-import win32api
-import win32con
+from ._backend import win32api, win32con
 
 from ..utils.utils import log
 

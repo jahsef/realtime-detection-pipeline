@@ -1,12 +1,12 @@
+import sys
+
 import cv2
 import cupy as cp
 import numpy as np
 from typing import Optional
 
 import dearpygui.dearpygui as dpg
-import ctypes
-from ctypes import wintypes
-from . import dpgoverlay, opencvgui
+from . import opencvgui
 from ..utils.utils import log
 
 
@@ -24,6 +24,10 @@ class GUI_Manager:
         self.config = config
         self.opencv_enabled = self.gui_settings["opencv_render"]
         self.dpg_enabled = self.gui_settings["dpg_overlay"]
+        if self.dpg_enabled and sys.platform != "win32":
+            # the overlay's click-through window is win32gui; KDE Wayland would need a layer-shell rewrite
+            log("dpg_overlay is Windows only, skipping it (use opencv_render for a debug view)", "WARNING")
+            self.dpg_enabled = False
         window_height, window_width = hw_capture  
         only_render_overlay_non_ads = self.gui_settings["only_render_overlay_non_ads"]
         self.overlay_render_cls_id = overlay_render_cls_id
@@ -36,6 +40,7 @@ class GUI_Manager:
             self.opencvgui = opencvgui.OpenCVGUI(window_height=window_height, window_width=window_width, config = self.config)
             
         if self.dpg_enabled:
+            from . import dpgoverlay  # Windows only (win32gui click-through)
             self.dpgoverlay = dpgoverlay.DPGOverlay(height=window_height, width=window_width,only_render_overlay_non_ads=only_render_overlay_non_ads,
                                                     overlay_render_cls_id=self.overlay_render_cls_id)
             

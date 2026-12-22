@@ -60,6 +60,8 @@ class UltralyticsAdapter:
 
     def __init__(self, impl):
         self.impl = impl
+        # ultralytics >= 8.4 renamed max_time_lost to max_frames_lost
+        self._lost_attr = "max_frames_lost" if hasattr(impl, "max_frames_lost") else "max_time_lost"
         self.frame_id = 0
         self._starts: dict[int, int] = {}  # track_id -> start_frame
         self._last = np.empty((0, 8), dtype=np.float32)
@@ -70,11 +72,11 @@ class UltralyticsAdapter:
 
     @property
     def max_time_lost(self) -> int:
-        return self.impl.max_time_lost
+        return getattr(self.impl, self._lost_attr)
 
     @max_time_lost.setter
     def max_time_lost(self, value: int) -> None:
-        self.impl.max_time_lost = int(value)
+        setattr(self.impl, self._lost_attr, int(value))
 
     def update(self, detections: np.ndarray) -> np.ndarray:
         """(N, 6) [x, y, w, h, conf, cls] -> (M, 8) [x1,y1,x2,y2,id,score,cls,idx]."""

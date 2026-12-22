@@ -8,15 +8,18 @@ _PREPROCESS_KERNEL_CP = cp.RawKernel(r"""
 extern "C" __global__
 void hwc_u8_to_nchw_f32_div255(const unsigned char* __restrict__ src,
                                 float* __restrict__ dst,
-                                const int H, const int W) {
+                                const int H, const int W,
+                                const long long s0, const long long s1, const long long s2) {
     // dst layout: (1, 3, H, W) contiguous -> dst[c*H*W + y*W + x]
-    // src layout: (H, W, 3)    contiguous -> src[y*W*3 + x*3 + c]
+    // src layout: (H, W, 3) at any byte strides -> src[y*s0 + x*s1 + c*s2]. Reads the
+    // capture libs' views in place: betterercam's BGRA->RGB flip (s1=4, s2=-1) and
+    // kwingrab's RGBA->RGB slice (s1=4, s2=1), so neither needs a copy first.
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     int c = blockIdx.z;  // 0,1,2
     if (x >= W || y >= H) return;
 
-    unsigned char v = src[(y * W + x) * 3 + c];
+    unsigned char v = src[y * s0 + x * s1 + c * s2];
     dst[c * H * W + y * W + x] = (float)v * (1.0f / 255.0f);
 }
 """, "hwc_u8_to_nchw_f32_div255")
@@ -76,7 +79,6 @@ class Model:
         """frame: (H, W, 3) cp.uint8. Returns (1, 3, H, W) cp.float32."""
         assert frame.dtype == cp.uint8 and frame.ndim == 3 and frame.shape[2] == 3
         H, W, _ = frame.shape
-        src = cp.ascontiguousarray(frame)  # no-op if already contiguous
         engine_in = getattr(getattr(self, 'model', None), 'input_buffer', None)
         # writing straight into the engine's graph-bound input skips a 4.9 MB copy
         if engine_in is not None and engine_in.shape == (1, 3, H, W) and engine_in.dtype == cp.float32:
@@ -87,7 +89,8 @@ class Model:
         grid = ((W + block[0] - 1) // block[0],
                 (H + block[1] - 1) // block[1],
                 3)
-        _PREPROCESS_KERNEL_CP(grid, block, (src, out, np.int32(H), np.int32(W)))
+        s0, s1, s2 = (np.int64(s) for s in frame.strides)
+        _PREPROCESS_KERNEL_CP(grid, block, (frame, out, np.int32(H), np.int32(W), s0, s1, s2))
         return out
     
     def _preprocess_torch(self, frame: cp.ndarray) -> torch.Tensor:

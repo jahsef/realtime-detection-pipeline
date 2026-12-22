@@ -4,10 +4,9 @@ Each factory builds and returns exactly one component; Aimbot.__init__
 orchestrates and assigns. This module must never import aimbot.py.
 """
 
+import sys
 from argparse import Namespace
 
-# can replace with bettercam just no cupy support; pass nvidia_gpu=False on create for bettercam
-import betterercam
 from screeninfo import get_monitors
 
 from .engine.hsv_crosshair import HSVCrosshairDetector
@@ -70,7 +69,8 @@ def get_screen_dims(cfg: dict) -> tuple[int, int]:
 
 
 def create_camera(screen_xy: tuple[int, int], base_hw_capture: tuple[int, int]):
-    """betterercam capture of a fixed region centered on screen at base_hw_capture size.
+    """Capture of a fixed region centered on screen at base_hw_capture size:
+    betterercam on Windows, kwingrab (KDE Wayland, via the screen-share portal) on Linux.
     base_model consumes the full frame; the sr model consumes a sub-slice.
     Note: ultralytics .pt inference assumes BGR input; engines here are trained on RGB."""
     screen_x, screen_y = screen_xy
@@ -85,6 +85,12 @@ def create_camera(screen_xy: tuple[int, int], base_hw_capture: tuple[int, int]):
         screen_x - base_x_offset,
         screen_y - base_y_offset,
     )
+    if sys.platform == 'linux':
+        # region is relative to the monitor picked in KDE's share dialog (remembered after the first run)
+        import kwingrab
+        return kwingrab.Camera(base_region, output_color='RGB')
+    # can replace with bettercam just no cupy support; pass nvidia_gpu=False on create for bettercam
+    import betterercam
     return betterercam.create(region=base_region, output_color='RGB', max_buffer_len=2, nvidia_gpu=True)
 
 
@@ -150,10 +156,18 @@ def create_tracker(cfg: dict, model_ext: str):
     elif tracker_impl == "cpp":
         from c_bytetracker.cpp_tracker import CppBYTETracker as BYTETracker
 
-    tracker = BYTETracker(args, frame_rate=target_frame_rate)
+    if tracker_impl == "ultralytics":
+        # ultralytics >= 8.4 dropped frame_rate and counts track_buffer in raw frames
+        import inspect
+        takes_rate = "frame_rate" in inspect.signature(BYTETracker.__init__).parameters
+        tracker = BYTETracker(args, frame_rate=target_frame_rate) if takes_rate else BYTETracker(args)
+    else:
+        tracker = BYTETracker(args, frame_rate=target_frame_rate)
     # stock ultralytics returns (M,8) with no lifetime cols and wants a results object,
     # not a raw (N,6) array — wrap it to match the loop's contract. vectorized/cpp are native.
     if tracker_impl == "ultralytics":
         from .engine.tracker_adapter import UltralyticsAdapter
         tracker = UltralyticsAdapter(tracker)
+        # same frame_rate/30 scaling as older ultralytics and the c_bytetracker impls
+        tracker.max_time_lost = int(target_frame_rate / 30.0 * args.track_buffer)
     return tracker

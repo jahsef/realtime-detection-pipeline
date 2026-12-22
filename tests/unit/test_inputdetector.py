@@ -1,7 +1,7 @@
 """GetAsyncKeyState-based input detection, driven through a fake win32api."""
 
 import pytest
-import win32con
+from src.aimbot.input._backend import win32con
 
 from src.aimbot.input import inputdetector
 from src.aimbot.input.inputdetector import InputDetector, _vk_for

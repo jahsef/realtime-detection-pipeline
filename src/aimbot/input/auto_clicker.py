@@ -1,7 +1,9 @@
 import time
 import threading
-import win32api
-import win32con
+try:
+    from ._backend import win32api, win32con
+except ImportError:  # run as a script: python auto_clicker.py
+    from _backend import win32api, win32con
 
 _DOWN_BIT = 0x8000  # GetAsyncKeyState high bit = key is down now
 
