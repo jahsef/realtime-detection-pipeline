@@ -2,6 +2,7 @@ import numpy as np
 import math
 from collections import OrderedDict
 from ..utils.utils import log
+from .distance import RidgeDistance
 
 
 class RingBuffer2D:
@@ -158,11 +159,10 @@ class TargetSelector:
         # Physics and targeting constants
         self.FOV_DEGREES = 80
         self.GRAVITY = 128  # Roblox default studs/s^2
-        self.TARGET_REAL_HEIGHT = 5
-        self.TARGET_REAL_WIDTH = 3.5
-        self.DISTANCE_CALIBRATION_FACTOR = 0.40
+        # 0.40 was tuned against the old width-only estimator, which read upright targets
+        # ~7% far at ADS zoom (~10% hip fire). 0.43 keeps the same effective drop on them.
+        self.DISTANCE_CALIBRATION_FACTOR = 0.43
         self.MIN_DISTANCE = 1.0  # studs; floor so degenerate boxes can't NaN the drop math
-        self.TARGET_MIN_WIDTH = 2.0  # shoulder width head-on, vs 3.5 side-on
         
         
 
@@ -191,6 +191,8 @@ class TargetSelector:
         self.max_deltas = cfg['sensitivity_settings']['max_deltas']
         self.hfov_rad = np.deg2rad(self.FOV_DEGREES)
         self.vfov_rad = 2 * np.arctan(np.tan(self.hfov_rad/2) * (self.screen_height/self.screen_width))
+        # per-track range from box shape + history; see distance.py
+        self.distance = RidgeDistance(screen_hw, self.hfov_rad, detection_window_dim)
 
         if not 1 <= self.WMA_WINDOW <= self.MOVEMENT_BUFFER_LENGTH:
             raise ValueError(f"WMA_WINDOW {self.WMA_WINDOW} must be in "
@@ -211,44 +213,12 @@ class TargetSelector:
         self._prev_detection_lifetime = 0  # 0 = updated this frame; N = N frames stale
         
 
-    def _calculate_distance(self, target_height_pixels=None, target_width_pixels=None):
-        """
-        Distance from apparent angular size, measured off WIDTH.
+    def _calculate_distance(self, detection):
+        """Calibrated range in studs to a tracker row [x1, y1, x2, y2, track_id, ...].
+        Call once per frame per track: it advances that track's history."""
+        d = self.distance.estimate(int(detection[4]), detection, self.zoom)
+        return max(self.MIN_DISTANCE, d * self.DISTANCE_CALIBRATION_FACTOR)
 
-        Width survives what actually occludes targets — legs behind terrain, torso behind
-        cover, crouching — while height collapses and reads as far away, which is what
-        piles on drop. The only thing that shrinks width is the target turning to face
-        you, and turning RAISES the height/width ratio, which occlusion can never do. So
-        a tall narrow box is a trustworthy "facing me" signal, and it is the one case
-        where the assumed width comes down. Height is the fallback when there's no width.
-        """
-        # supposedly most games use tan fov scaling rather than linear
-        eff_vert_fov = 2 * np.atan(np.tan(self.vfov_rad / 2) / self.zoom)
-        eff_horiz_fov = 2 * np.atan(np.tan(self.hfov_rad / 2) / self.zoom)
-
-        if not target_width_pixels:
-            if not target_height_pixels:
-                # degenerate 0x0 box: nothing measurable. distance 0 would NaN the
-                # drop math downstream (real_drop / distance) — return the floor.
-                return self.MIN_DISTANCE
-            angular_v = target_height_pixels / (self.screen_height / eff_vert_fov)
-            distance = self.TARGET_REAL_HEIGHT / (2 * math.tan(angular_v / 2))
-            return max(self.MIN_DISTANCE, distance * self.DISTANCE_CALIBRATION_FACTOR)
-
-        angular_h = target_width_pixels / (self.screen_width / eff_horiz_fov)
-        real_w = self.TARGET_REAL_WIDTH
-        if target_height_pixels:
-            angular_v = target_height_pixels / (self.screen_height / eff_vert_fov)
-            ratio = angular_v / angular_h
-            # only a box TALLER than side-on proportions narrows the assumed width. a
-            # squat box means occlusion, and occlusion doesn't move the shoulders.
-            if ratio > self.TARGET_REAL_HEIGHT / self.TARGET_REAL_WIDTH:
-                real_w = min(self.TARGET_REAL_WIDTH,
-                             max(self.TARGET_MIN_WIDTH, self.TARGET_REAL_HEIGHT / ratio))
-
-        distance = real_w / (2 * math.tan(angular_h / 2))
-        return max(self.MIN_DISTANCE, distance * self.DISTANCE_CALIBRATION_FACTOR)
-    
     def _calculate_travel_time(self, delta_x):
         time_of_flight = delta_x / self.projectile_velocity
         return time_of_flight
@@ -427,7 +397,6 @@ class TargetSelector:
         # from the main loop every frame to keep precision/base routing unstuck.
 
         x1,y1,x2,y2 = highest_prio_enemy_detection[:4]
-        w = x2 - x1
         h = y2 - y1
         aim_x = (x1+x2)/2#getting center
         aim_y = (y1+y2)/2
@@ -438,7 +407,7 @@ class TargetSelector:
 
 
         if self.predict_drop:
-            predicted_dist = self._calculate_distance(target_height_pixels=h, target_width_pixels=w)
+            predicted_dist = self._calculate_distance(highest_prio_enemy_detection)
             predicted_bullet_travel_time = self._calculate_travel_time(predicted_dist)
             real_drop = self._calculate_bullet_drop(predicted_bullet_travel_time)
             screen_drop = self._convert_to_screen_drop(real_drop,predicted_dist)
@@ -567,7 +536,7 @@ if __name__ == '__main__':
     bench("RingBuffer2D.decay",            lambda: ts.buffer.decay(0.3))
     bench("_get_closest_detection",        lambda: ts._get_closest_detection(enemy_dets, crosshair))
     bench("_get_highest_priority_target",  lambda: ts._get_highest_priority_target(enemy_dets, crosshair))
-    bench("_calculate_distance",           lambda: ts._calculate_distance(target_height_pixels=60, target_width_pixels=30))
+    bench("_calculate_distance",           lambda: ts._calculate_distance(enemy_dets[0]))
     bench("_get_crosshair",               lambda: ts._get_crosshair(detections))
     bench("get_deltas",                    lambda: ts.get_deltas(detections))
     bench("lead_target",                   lambda: ts.lead_target(predicted_bullet_travel_time=0.05, unscaled_deltas=(3.0, -2.0), target_id=1))

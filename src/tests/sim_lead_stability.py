@@ -259,9 +259,10 @@ def simulate(cfg, path, tune, world):
         # as it points after this frame's move
         tof = 0.0
         if ts.predict_drop:
-            tof = ts._calculate_travel_time(ts._calculate_distance(
-                target_height_pixels=float(det[0, 3] - det[0, 1]),
-                target_width_pixels=float(det[0, 2] - det[0, 0])))
+            # the range get_deltas just used for this track (track id 1), not a new reading
+            d = max(ts.MIN_DISTANCE,
+                    ts.distance.current(1) * ts.DISTANCE_CALIBRATION_FACTOR)
+            tof = ts._calculate_travel_time(d)
         fx, _ = path(f + int(round(tof * fps)))
         hit.append(fx - view[0] - CENTER)
 
@@ -327,9 +328,15 @@ class Batch:
         self.W = xp.asarray(W)
         self.warmup = probe.LEAD_AGE_WARMUP_FRAMES
         self.G = probe.GRAVITY
-        self.RH, self.RW = probe.TARGET_REAL_HEIGHT, probe.TARGET_REAL_WIDTH
         self.calib, self.min_dist = probe.DISTANCE_CALIBRATION_FACTOR, probe.MIN_DISTANCE
-        self.min_w = probe.TARGET_MIN_WIDTH
+        # RidgeDistance, batched over lanes: same weights, per-lane history and smoothing
+        rd = probe.distance
+        self.rd_w2 = xp.asarray(rd._w2)
+        self.rd_win, self.rd_alpha = rd.window, rd.alpha
+        self.rd_half_w, self.rd_tan = rd.half_w, rd.tan_half_hfov
+        self.rd_hist = xp.full((B, 3, rd.window), -xp.inf)   # log aw, log ah, ratio
+        self.rd_i = 0
+        self.rd_logd = None
         self.hfov, self.vfov = probe.hfov_rad, probe.vfov_rad
         self.sh, self.sw = probe.screen_height, probe.screen_width
         self.cx, self.cy = probe.detection_window_center
@@ -348,20 +355,31 @@ class Batch:
 
     # --- ported pieces --------------------------------------------------------
 
-    def _distance(self, h, w, zoom):
+    def _distance(self, x1, y1, x2, y2, zoom):
+        """RidgeDistance.estimate for every lane at once (one track per lane)."""
         xp = self.xp
         eff_v = 2 * math.atan(math.tan(self.vfov / 2) / zoom)
-        eff_h = 2 * math.atan(math.tan(self.hfov / 2) / zoom)
-        ang_v = h / (self.sh / eff_v)
-        ang_h = w / (self.sw / eff_h)
-        nominal = self.RH / self.RW
-        ratio = ang_v / ang_h
-        # only a taller-than-side-on box narrows the assumed width
-        real_w = xp.where(ratio > nominal,
-                          xp.minimum(self.RW, xp.maximum(self.min_w, self.RH / ratio)),
-                          self.RW)
-        d = real_w / (2 * xp.tan(ang_h / 2))
-        return xp.maximum(self.min_dist, d * self.calib), eff_v
+        f = self.rd_half_w / (self.rd_tan / zoom)
+        x2 = xp.maximum(x2, x1 + 1.0)
+        y2 = xp.maximum(y2, y1 + 1.0)
+        aw = xp.arctan((x2 - self.cx) / f) - xp.arctan((x1 - self.cx) / f)
+        ah = xp.arctan((self.cy - y1) / f) - xp.arctan((self.cy - y2) / f)
+        ox = xp.arctan(((x1 + x2) / 2 - self.cx) / f)
+        oy = xp.arctan((self.cy - (y1 + y2) / 2) / f)
+        law, lah = xp.log(aw), xp.log(ah)
+        ratio = lah - law
+        self.rd_hist[:, 0, self.rd_i] = law
+        self.rd_hist[:, 1, self.rd_i] = lah
+        self.rd_hist[:, 2, self.rd_i] = ratio
+        self.rd_i = (self.rd_i + 1) % self.rd_win
+        mx = self.rd_hist.max(axis=2)
+        z = xp.stack([ratio, xp.abs(ox) * 4, oy * 4, mx[:, 0] - law, mx[:, 1] - lah,
+                      mx[:, 1] - mx[:, 0], mx[:, 2] - ratio, xp.ones_like(law)], 1)
+        y = ((z[:, :, None] * z[:, None, :]).reshape(len(z), -1) @ self.rd_w2 * z).sum(1)
+        log_d = y - xp.log(2 * xp.tan(aw / 2))
+        self.rd_logd = log_d if self.rd_logd is None else (
+            self.rd_alpha * log_d + (1 - self.rd_alpha) * self.rd_logd)
+        return xp.maximum(self.min_dist, xp.exp(self.rd_logd) * self.calib), eff_v
 
     def _rsi(self, dx, dy):
         """RSIDampener.update, batched. Returns (B,) factor."""
@@ -418,12 +436,11 @@ class Batch:
         if self.head_toggle:
             aim_y = aim_y - h * np.float32(self.head_off)
         aim_x, aim_y = aim_x.astype(xp.float64), aim_y.astype(xp.float64)
-        hd, wd = h.astype(xp.float64), w.astype(xp.float64)
 
         lead_x = xp.zeros(self.B)
         tof = xp.zeros(self.B)
         if self.predict_drop:
-            dist, eff_v = self._distance(hd, wd, zoom)
+            dist, eff_v = self._distance(*(v.astype(xp.float64) for v in (x1, y1, x2, y2)), zoom)
             tof = dist / self.proj_v
             aim_y = aim_y - (0.5 * self.G * tof ** 2 / dist) * (self.sh / eff_v)
             if self.lead_on:
@@ -654,8 +671,9 @@ def main():
     params = list(sweep_values)
     pinned = {p: v[0] for p, v in sweep_values.items()} | {"fps": conf["fps"]}
 
-    d = probe._calculate_distance(target_height_pixels=conf["box_h"],
-                                  target_width_pixels=conf["box_w"])
+    c = probe.detection_window_center
+    d = probe._calculate_distance(np.array([c[0] - conf["box_w"] / 2, c[1] - conf["box_h"] / 2,
+                                            c[0] + conf["box_w"] / 2, c[1] + conf["box_h"] / 2, 0]))
     gains = [ls * conf["fps"] * (d / pv) for ls in sweep_values["BASE_LEAD_SENS"]
              for pv in sweep_values["projectile_velocity"]]
     # hit error looks ahead by the bullet's flight time, so the world tables

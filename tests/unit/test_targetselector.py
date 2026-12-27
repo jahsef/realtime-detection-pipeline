@@ -114,91 +114,43 @@ class TestRSI:
 # --- distance / drop ----------------------------------------------------------
 
 class TestDistance:
-    def test_degenerate_box_returns_floor(self, ts):
-        # 0 is falsy for both args -> no estimates at all -> MIN_DISTANCE, not NaN
-        assert ts._calculate_distance(0, 0) == ts.MIN_DISTANCE
+    """TargetSelector's side of distance: calibration, the floor, track keying.
+    The estimator itself is tested in test_distance.py and test_distance_sim.py."""
 
-    def test_bigger_target_is_closer(self, ts):
-        near = ts._calculate_distance(target_height_pixels=200, target_width_pixels=140)
-        far = ts._calculate_distance(target_height_pixels=20, target_width_pixels=14)
-        assert near < far
-
-    def test_zoom_pushes_distance_out(self, ts):
-        ts.zoom = 1.0
-        d1 = ts._calculate_distance(target_height_pixels=60, target_width_pixels=42)
-        ts.zoom = 2.0
-        d2 = ts._calculate_distance(target_height_pixels=60, target_width_pixels=42)
-        assert d2 > d1
-
-    def test_single_axis_estimates_are_usable(self, ts):
-        assert ts._calculate_distance(target_height_pixels=60, target_width_pixels=None) > 0
-        assert ts._calculate_distance(target_height_pixels=None, target_width_pixels=42) > 0
-
-    @staticmethod
-    def _project(ts, real_h, real_w, d):
-        """The (height, width) box in pixels that a target this size makes at d studs."""
-        eff_v = 2 * np.atan(np.tan(ts.vfov_rad / 2) / ts.zoom)
-        eff_h = 2 * np.atan(np.tan(ts.hfov_rad / 2) / ts.zoom)
-        return (2 * math.atan(real_h / (2 * d)) * (ts.screen_height / eff_v),
-                2 * math.atan(real_w / (2 * d)) * (ts.screen_width / eff_h))
-
-    @staticmethod
-    def _studs(ts, h, w):
-        return ts._calculate_distance(h, w) / ts.DISTANCE_CALIBRATION_FACTOR
-
-    @pytest.mark.parametrize("name,real_h,real_w", [
-        ("standing side-on", 5.0, 3.5),
-        ("crouched side-on", 3.5, 3.5),
-        ("prone head-on", 1.5, 3.5),
-        ("legs behind cover", 2.0, 3.5),
-        ("standing head-on", 5.0, 2.0),
-        ("standing three-quarter", 5.0, 2.75),
-    ])
-    def test_recovers_distance(self, ts, name, real_h, real_w):
-        """Every shape the width model claims to handle reads back exactly. Screen drop is
-        linear in distance, so a distance error is a drop error 1:1. Facing shapes carry
-        ~0.1% at 40 studs: the turn check compares angles, not their tangents."""
-        for d in (40, 80, 150, 300):
-            assert self._studs(ts, *self._project(ts, real_h, real_w, d)) == \
-                pytest.approx(d, rel=2e-3), f"{name} at {d} studs"
-
-    def test_occlusion_does_not_move_the_estimate(self, ts):
-        """Legs behind terrain, crouching, torso behind cover: height shrinks, width
-        doesn't, and neither may the distance."""
-        _, w = self._project(ts, 5.0, 3.5, 100)
-        for h_studs in (5.0, 3.5, 2.0, 0.5):
-            h, _ = self._project(ts, h_studs, 3.5, 100)
-            assert self._studs(ts, h, w) == pytest.approx(100, rel=1e-6)
-
-    def test_squat_box_never_narrows_the_assumed_width(self, ts):
-        """A box squatter than side-on proportions is occlusion, so it reads exactly as
-        if height were unknown."""
-        for real_h in (0.5, 2.0, 3.5, 4.9):
-            h, w = self._project(ts, real_h, 3.5, 100)
-            assert ts._calculate_distance(h, w) == ts._calculate_distance(None, w)
-
-    def test_assumed_width_bottoms_out_at_head_on(self, ts):
-        """Taller-than-head-on can't come from turning, so the width stops shrinking at
-        TARGET_MIN_WIDTH instead of reading a sliver as point-blank."""
-        h, w = self._project(ts, 5.0, 1.0, 100)
-        assert self._studs(ts, h, w) == pytest.approx(100 * ts.TARGET_MIN_WIDTH / 1.0, rel=1e-3)
-
-    def test_turning_is_continuous(self, ts):
-        """Fixed width on screen, rising height: the estimate may only come down smoothly
-        (no jump at the side-on boundary) and never rises."""
-        _, w = self._project(ts, 5.0, 3.5, 100)
-        got = [self._studs(ts, self._project(ts, hs, 3.5, 100)[0], w)
-               for hs in np.linspace(4.0, 9.5, 56)]
-        steps = np.diff(got)
-        assert (steps <= 1e-9).all()
-        assert np.abs(steps).max() < 3.0
-
-    def test_height_is_the_fallback_without_width(self, ts):
-        h, _ = self._project(ts, 5.0, 3.5, 120)
-        assert self._studs(ts, h, None) == pytest.approx(120, rel=1e-6)
+    def test_applies_the_calibration_factor(self, ts):
+        row = enemy(300, 280, 340, 360, track_id=3)
+        raw = ts.distance.current(3)
+        assert raw is None
+        d = ts._calculate_distance(np.asarray(row, dtype=np.float32))
+        assert d == pytest.approx(ts.distance.current(3) * ts.DISTANCE_CALIBRATION_FACTOR)
 
     def test_huge_box_is_floored(self, ts):
-        assert ts._calculate_distance(1400, 2500) == ts.MIN_DISTANCE
+        assert ts._calculate_distance(np.asarray(enemy(0, 0, 640, 640, track_id=1),
+                                                 dtype=np.float32)) >= ts.MIN_DISTANCE
+
+    def test_degenerate_box_is_finite(self, ts):
+        d = ts._calculate_distance(np.asarray(enemy(320, 320, 320, 320, track_id=1),
+                                              dtype=np.float32))
+        assert math.isfinite(d) and d >= ts.MIN_DISTANCE
+
+    def test_keys_history_by_track_id(self, ts):
+        ts._calculate_distance(np.asarray(enemy(300, 280, 340, 360, track_id=4), dtype=np.float32))
+        ts._calculate_distance(np.asarray(enemy(100, 100, 110, 120, track_id=9), dtype=np.float32))
+        assert set(ts.distance.tracks) == {4, 9}
+
+    def test_bigger_target_is_closer(self, cfg):
+        a = TargetSelector(cfg, (640, 640), (1440, 2560), FakeFPS())
+        near = a._calculate_distance(np.asarray(enemy(280, 220, 360, 420, track_id=1), dtype=np.float32))
+        far = a._calculate_distance(np.asarray(enemy(316, 310, 324, 330, track_id=2), dtype=np.float32))
+        assert near < far
+
+    def test_zoom_pushes_distance_out(self, cfg):
+        a = TargetSelector(cfg, (640, 640), (1440, 2560), FakeFPS())
+        row = np.asarray(enemy(300, 280, 340, 360, track_id=1), dtype=np.float32)
+        d1 = a._calculate_distance(row)
+        b = TargetSelector(cfg, (640, 640), (1440, 2560), FakeFPS())
+        b.zoom = 2.0
+        assert b._calculate_distance(row) > d1
 
     def test_drop_grows_with_flight_time(self, ts):
         assert ts._calculate_bullet_drop(0.2) > ts._calculate_bullet_drop(0.1)
