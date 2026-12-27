@@ -19,7 +19,7 @@ from src.aimbot.engine.hsv_crosshair import (  # noqa: E402
     _HSV_V_MIN,
     _HS_RATIO_THRESHOLD,
     cupy_red_mask,
-    fused_red_mask_suppress,
+    red_mask_suppress,
 )
 from tests.support.fakes import crosshair_frame, nametag_bar  # noqa: E402
 
@@ -125,11 +125,11 @@ class TestCupyRedMask:
         assert out.dtype == cp.bool_
 
 
-class TestFusedMaskSuppress:
+class TestRedMaskSuppress:
     def test_matches_mask_then_suppress_reference(self):
         frame = _mixed_frame()
-        got = cp.asnumpy(fused_red_mask_suppress(cp.asarray(frame), **HSV_ARGS,
-                                                 ratio=_HS_RATIO_THRESHOLD))
+        got = cp.asnumpy(red_mask_suppress(cp.asarray(frame), **HSV_ARGS,
+                                           ratio=_HS_RATIO_THRESHOLD))
         want = ref_row_suppress(ref_red_mask(frame, **HSV_ARGS), _HS_RATIO_THRESHOLD)
         np.testing.assert_array_equal(got, want)
 
@@ -139,42 +139,17 @@ class TestFusedMaskSuppress:
         frame = np.zeros((240, 240, 3), dtype=np.uint8)
         frame[100, 20:220] = (222, 40, 14)
         raw = cp.asnumpy(cupy_red_mask(cp.asarray(frame), **HSV_ARGS))
-        fused = cp.asnumpy(fused_red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
+        fused = cp.asnumpy(red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
         assert raw.sum() == 200
         assert fused.sum() == 0
 
     def test_suppression_spares_a_compact_reticle(self):
         frame = crosshair_frame(240, 240, 120, 120, noise=False)
-        fused = cp.asnumpy(fused_red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
+        fused = cp.asnumpy(red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
         assert fused.sum() > 0, "a symmetric plus must survive row-suppression"
-
-    def test_strided_view_equals_contiguous_copy(self):
-        """The pitch fast-path consumes a slice of a bigger frame without copying.
-        A wrong pitch silently reads the wrong pixels — this is the guard."""
-        full = _mixed_frame(480, 480, seed=3)
-        view = cp.asarray(full)[100:340, 60:300]
-        assert not view.flags.c_contiguous
-        got = cp.asnumpy(fused_red_mask_suppress(view, **HSV_ARGS))
-        want = cp.asnumpy(fused_red_mask_suppress(cp.ascontiguousarray(view), **HSV_ARGS))
-        np.testing.assert_array_equal(got, want)
-
-    def test_negative_stride_view_falls_back_correctly(self):
-        """A channel-flipped (BGR->RGB) view can't be described by a pitch, so the
-        function must copy rather than misread."""
-        full = _mixed_frame(240, 240, seed=4)
-        flipped = cp.asarray(full[..., ::-1])
-        got = cp.asnumpy(fused_red_mask_suppress(flipped, **HSV_ARGS))
-        want = ref_row_suppress(ref_red_mask(full[..., ::-1].copy(), **HSV_ARGS))
-        np.testing.assert_array_equal(got, want)
-
-    def test_writes_into_caller_buffer(self):
-        frame = _mixed_frame(240, 240)
-        buf = cp.empty((240, 240), dtype=cp.uint8)
-        out = fused_red_mask_suppress(cp.asarray(frame), **HSV_ARGS, out=buf)
-        assert out.data.ptr == buf.data.ptr, "hot path must not allocate"
 
     def test_empty_mask_frame_is_all_false(self):
         frame = np.zeros((240, 240, 3), dtype=np.uint8)
         frame[..., 2] = 255  # pure blue
-        got = cp.asnumpy(fused_red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
+        got = cp.asnumpy(red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
         assert got.sum() == 0

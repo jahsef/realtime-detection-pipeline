@@ -1,7 +1,7 @@
 import cupy as cp
 import numpy as np
 
-from .hsv_crosshair import _GAUSS_EDGE_FACTOR, _HSV_BOX_SIZE, HSVCrosshairDetector
+from .hsv_crosshair import _GAUSS_EDGE_FACTOR, HSVCrosshairDetector, HostResult, box_row, pitched_rgb
 
 # all thresholds were tuned at this crop on data/scope_hsv_template_shenanigans (see src/tests/scope_cross.py)
 _SCOPE_CROP = 400
@@ -17,12 +17,13 @@ _TILE = 32
 _TILE_THREADS = 256
 
 # One launch. Each block owns a TILE x TILE patch: it computes gray for the patch plus a halo in
-# shared memory, the raw line masks the opening needs, then the opened masks and per-block line
-# counts. The last block to finish (atomic ticket) runs the peak/arm checks and resets the counters,
-# so no second launch or device-wide barrier is needed.
-# Gray and the opening reproduce cv2 exactly (BGR2GRAY fixed point; erode then dilate with a 1xR
-# kernel, anchor R/2, erode border = 1, dilate border = 0) because tests/unit/test_scope_detector.py
-# checks this against the numpy/cv2 prototype.
+# shared memory, then the raw line masks for its halo rows and cols, packed one 32-bit word per
+# row/col with warp ballots, so the opening is a few ANDs/ORs per word instead of a per-pixel
+# gather. The last block to finish (atomic ticket) runs the peak/arm checks and resets the
+# counters, so no second launch or device-wide barrier is needed.
+# The opening matches cv2 (erode then dilate with a 1xR kernel, anchor R/2, erode border = 1,
+# dilate border = 0). Gray uses BGR2GRAY's fixed-point formula; cv2's SIMD path rounds a few
+# pixels (~0.25%) one level differently, so masks can differ from the cv2 prototype by a pixel.
 _SCOPE_SRC = r"""
 #define TILE %(tile)d
 #define KMAX %(kmax)d
@@ -31,9 +32,12 @@ _SCOPE_SRC = r"""
 #define RB (RUN - 1 - RA)
 #define VHALO_LO (2 * RA)
 #define VHALO_HI (2 * RB)
-#define GH (TILE + 2 * KMAX + VHALO_LO + VHALO_HI)
-#define GOFF (KMAX + VHALO_LO)
+#define GLO (KMAX > VHALO_LO ? KMAX : VHALO_LO)
+#define GHI (KMAX > VHALO_HI ? KMAX : VHALO_HI)
+#define GH (TILE + GLO + GHI)
+#define GOFF GLO
 #define RH (TILE + VHALO_LO + VHALO_HI)
+#define ER (TILE + RUN - 1)
 
 __device__ __forceinline__ int gray_at(const unsigned char* rgb, int y, int x, int pitch) {
     int base = (y * pitch + x) * 3;
@@ -49,16 +53,6 @@ __device__ __forceinline__ unsigned char raw_line(const unsigned char* g, int id
     return (a - c > contrast) || (b - c > contrast);
 }
 
-// bit j of the window is raw at p - 2*RA + j (out of image = 1); eroded(p - RA + i) is bits i..i+RUN-1
-__device__ __forceinline__ unsigned char open_bits(unsigned int bits, int p, int len) {
-    const unsigned int full = (1u << RUN) - 1;
-    for (int i = 0; i < RUN; ++i) {
-        int t = p - RA + i;
-        if (t >= 0 && t < len && ((bits >> i) & full) == full) return 1;
-    }
-    return 0;
-}
-
 extern "C" __global__
 void scope_cross(const unsigned char* __restrict__ rgb,
                  unsigned char* __restrict__ vmask, unsigned char* __restrict__ hmask,
@@ -69,8 +63,7 @@ void scope_cross(const unsigned char* __restrict__ rgb,
                  const int k0, const int k1, const int contrast, const int dark_max,
                  const double min_frac, const double min_arm, const double max_offset) {
     __shared__ unsigned char g[GH * GH];
-    __shared__ unsigned char vr[RH * TILE];
-    __shared__ unsigned char hr[TILE * RH];
+    __shared__ unsigned int wv[RH], wh[RH], ev[ER], eh[ER], ov[TILE], oh[TILE];
     __shared__ int ccnt[TILE], rcnt[TILE];
     __shared__ bool is_last;
 
@@ -83,35 +76,62 @@ void scope_cross(const unsigned char* __restrict__ rgb,
         int yy = min(max(gy0 + r, 0), H - 1), xx = min(max(gx0 + c, 0), W - 1);
         g[i] = (unsigned char)gray_at(rgb, yy, xx, pitch);
     }
-    if (tid < TILE) { ccnt[tid] = 0; rcnt[tid] = 0; }
     __syncthreads();
 
-    // vr: rows [y0 - 2RA, y0 + TILE + 2RB) x tile cols; hr: tile rows x cols [x0 - 2RA, x0 + TILE + 2RB)
-    for (int i = tid; i < RH * TILE; i += nt) {
-        int r = i / TILE, c = i - r * TILE;
-        int gi = (r + KMAX) * GH + (c + GOFF);
-        vr[i] = raw_line(g, gi, 1, k0, k1, contrast, dark_max);
-        int r2 = i / RH, c2 = i - r2 * RH;
-        int gi2 = (r2 + GOFF) * GH + (c2 + KMAX);
-        hr[i] = raw_line(g, gi2, GH, k0, k1, contrast, dark_max);
+
+    // warp w packs halo rows (vertical lines) then halo cols (horizontal lines); out-of-image = all ones
+    const int lane = tid & 31, warp = tid >> 5, nw = nt >> 5;
+    for (int r = warp; r < RH; r += nw) {
+        int y = y0 - VHALO_LO + r;
+        unsigned char f = raw_line(g, (r + GLO - VHALO_LO) * GH + lane + GLO, 1, k0, k1, contrast, dark_max);
+        unsigned int w = __ballot_sync(0xffffffff, f);
+        if (lane == 0) wv[r] = (y < 0 || y >= H) ? 0xffffffffu : w;
+        int x = x0 - VHALO_LO + r;
+        f = raw_line(g, (lane + GLO) * GH + r + GLO - VHALO_LO, GH, k0, k1, contrast, dark_max);
+        w = __ballot_sync(0xffffffff, f);
+        if (lane == 0) wh[r] = (x < 0 || x >= W) ? 0xffffffffu : w;
     }
     __syncthreads();
-
+    // erosion over RUN (eroded positions outside the image are 0: dilate border)
+    if (tid < 2 * ER) {
+        int ax = tid >= ER, t = tid - ax * ER;
+        const unsigned int* src = ax ? wh : wv;
+        unsigned int e = 0xffffffffu;
+        #pragma unroll
+        for (int j = 0; j < RUN; ++j) e &= src[t + j];
+        int pos = (ax ? x0 : y0) - RA + t, len = ax ? W : H;
+        if (pos < 0 || pos >= len) e = 0;
+        (ax ? eh : ev)[t] = e;
+    }
+    __syncthreads();
+    if (tid < 2 * TILE) {
+        int ax = tid >= TILE, p = tid - ax * TILE;
+        const unsigned int* src = ax ? eh : ev;
+        unsigned int o = 0;
+        #pragma unroll
+        for (int i = 0; i < RUN; ++i) o |= src[p + i];
+        // keep only in-image bits (bit index runs along the other axis)
+        int lim = ax ? H - y0 : W - x0;
+        if (lim < 32) o &= (1u << max(lim, 0)) - 1u;
+        int pos = (ax ? x0 : y0) + p, len = ax ? W : H;
+        if (pos >= len) o = 0;
+        (ax ? oh : ov)[p] = o;   // ov[row] bit=col, oh[col] bit=row
+    }
+    __syncthreads();
+    if (tid < 2 * TILE) {
+        int ax = tid >= TILE, k = tid - ax * TILE;
+        const unsigned int* src = ax ? ov : oh;  // ccnt[col] from ov bits, rcnt[row] from oh bits
+        int c = 0;
+        #pragma unroll
+        for (int i = 0; i < TILE; ++i) c += (src[i] >> k) & 1u;
+        (ax ? ccnt : rcnt)[k] = c;
+    }
     for (int i = tid; i < TILE * TILE; i += nt) {
         int ty = i / TILE, tx = i - ty * TILE;
         int y = y0 + ty, x = x0 + tx;
         if (y >= H || x >= W) continue;
-        unsigned int vb = 0, hb = 0;
-        for (int j = 0; j < 2 * RUN - 1; ++j) {
-            int qy = y - 2 * RA + j, qx = x - 2 * RA + j;
-            if (qy < 0 || qy >= H || vr[(ty + j) * TILE + tx]) vb |= 1u << j;
-            if (qx < 0 || qx >= W || hr[ty * RH + tx + j]) hb |= 1u << j;
-        }
-        unsigned char v = open_bits(vb, y, H), h = open_bits(hb, x, W);
-        vmask[y * W + x] = v;
-        hmask[y * W + x] = h;
-        if (v) atomicAdd(&ccnt[tx], 1);
-        if (h) atomicAdd(&rcnt[ty], 1);
+        vmask[y * W + x] = (ov[ty] >> tx) & 1u;
+        hmask[y * W + x] = (oh[tx] >> ty) & 1u;
     }
     __syncthreads();
 
@@ -188,7 +208,8 @@ _SCOPE_KERNEL = cp.RawKernel(
 
 
 class ScopeCrosshairDetector:
-    def __init__(self, crosshair_cls_id: int, frame_hw: tuple[int, int]):
+    def __init__(self, crosshair_cls_id: int, frame_hw: tuple[int, int], out: cp.ndarray | None = None):
+        """out: optional (5,) float64 device buffer for (cx, cy, frac_x, frac_y, found)."""
         self.crosshair_cls_id = int(crosshair_cls_id)
         self.frame_h, self.frame_w = int(frame_hw[0]), int(frame_hw[1])
         self.roi = min(_SCOPE_CROP, self.frame_h, self.frame_w)
@@ -200,20 +221,18 @@ class ScopeCrosshairDetector:
         # zeroed once here; the kernel's last block re-zeroes both after each launch
         self._counts = cp.zeros(2 * self.roi, dtype=cp.int32)
         self._ticket = cp.zeros(1, dtype=cp.uint32)
-        self._out = cp.empty(5, dtype=cp.float64)
+        self._out = cp.empty(5, dtype=cp.float64) if out is None else out
+        self._result = HostResult(5)
         c = np.arange(self.roi) - (self.roi - 1) / 2
         sigma = (self.roi / 2) / _GAUSS_EDGE_FACTOR
         self._prior = cp.asarray(np.exp(-c ** 2 / (2 * sigma ** 2)))
         tiles = (self.roi + _TILE - 1) // _TILE
         self._grid = (tiles, tiles)
+        assert _TILE == 32, "one warp ballot packs a tile row/col into a 32-bit word"
         assert 2 * _SCOPE_MIN_RUN - 1 <= 32
 
-    def launch(self, roi: cp.ndarray) -> None:
-        s0, s1, s2 = roi.strides
-        if s1 == 3 and s2 == 1 and s0 > 0 and s0 % 3 == 0:
-            src, pitch = roi, s0 // 3
-        else:
-            src, pitch = cp.ascontiguousarray(roi), int(roi.shape[1])
+    def _launch_roi(self, roi: cp.ndarray) -> None:
+        src, pitch = pitched_rgb(roi)
         n = np.int32(self.roi)
         _SCOPE_KERNEL(self._grid, (_TILE_THREADS,),
                       (src, self._vmask, self._hmask, self._counts, self._ticket,
@@ -222,81 +241,66 @@ class ScopeCrosshairDetector:
                        np.int32(_SCOPE_CONTRAST), np.int32(_SCOPE_DARK_MAX),
                        np.float64(_SCOPE_MIN_FRAC), np.float64(_SCOPE_MIN_ARM), np.float64(_SCOPE_MAX_OFFSET)))
 
+    def launch(self, rgb_frame_gpu: cp.ndarray) -> None:
+        """Queue the scope kernel on the current stream; the result lands in its out buffer."""
+        self._launch_roi(self._crop(rgb_frame_gpu))
+
     @property
     def masks(self) -> tuple[cp.ndarray, cp.ndarray]:
         return self._vmask, self._hmask
 
     def process_roi(self, roi: cp.ndarray):
-        self.launch(roi)
+        self._launch_roi(roi)
         cx, cy, fx, fy, found = self._out.get()
         return (cx, cy) if found else None, (fx, fy)
 
     def _crop(self, rgb_frame_gpu: cp.ndarray) -> cp.ndarray:
         return rgb_frame_gpu[self._y0:self._y0 + self.roi, self._x0:self._x0 + self.roi]
 
-    def _row(self, cx, cy, found) -> np.ndarray:
+    def row(self, cx, cy, found) -> np.ndarray:
+        """Detection row from the kernel's (cx, cy, found), in frame coords."""
         if not found:
             return np.empty((0, 6), dtype=np.float32)
-        return _box_row(cx + self._x0, cy + self._y0, self.crosshair_cls_id)
+        return box_row(cx + self._x0, cy + self._y0, self.crosshair_cls_id)
 
-    def begin(self, rgb_frame_gpu: cp.ndarray, ready: cp.cuda.Event) -> None:
-        if getattr(self, "_stream", None) is None:
-            self._stream = cp.cuda.Stream(non_blocking=True)
-        self._stream.wait_event(ready)
-        with self._stream:
-            self.launch(self._crop(rgb_frame_gpu))
+    # same begin/finish contract as HSVCrosshairDetector
+    def begin(self, rgb_frame_gpu: cp.ndarray) -> None:
+        self.launch(rgb_frame_gpu)
 
     def finish(self) -> np.ndarray:
-        with self._stream:
-            cx, cy, _, _, found = self._out.get()
-        return self._row(cx, cy, found)
+        self._result.fetch(self._out, cp.cuda.get_current_stream())
+        cx, cy, _, _, found = self._result.wait()
+        return self.row(cx, cy, found)
 
     def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
         pt, _ = self.process_roi(self._crop(rgb_frame_gpu))
-        return self._row(*(pt or (0.0, 0.0)), pt is not None)
+        return self.row(*(pt or (0.0, 0.0)), pt is not None)
 
 
-
-def _box_row(cx: float, cy: float, cls_id: int) -> np.ndarray:
-    half = _HSV_BOX_SIZE / 2
-    return np.array([[cx - half, cy - half, cx + half, cy + half, 1.0, float(cls_id)]], dtype=np.float32)
-
-
-# runs scope and red_dot (heuristic_spam) every frame on two streams; a found scope cross wins
+# runs scope and red_dot (heuristic_spam) every frame; a found scope cross wins
 class ScopeRedDotDetector:
 
     def __init__(self, crosshair_cls_id: int, frame_hw: tuple[int, int],
                  center_crop_hw: tuple[int, int] | None = None):
         self.crosshair_cls_id = int(crosshair_cls_id)
-        self.scope = ScopeCrosshairDetector(crosshair_cls_id, frame_hw)
-        self.red = HSVCrosshairDetector("heuristic_spam", crosshair_cls_id, frame_hw, center_crop_hw)
-        # both kernels write into one buffer so a frame costs a single sync + D2H
-        self._out = cp.empty(8, dtype=cp.float64)
-        self.red._hs_out = self._out[:3]
-        self.scope._out = self._out[3:]
-        self._s_red = cp.cuda.Stream(non_blocking=True)
-        self._s_scope = cp.cuda.Stream(non_blocking=True)
+        # both kernels write into one buffer so a frame costs a single copy back
+        self._dev = cp.empty(8, dtype=cp.float64)
+        self._result = HostResult(8)
+        self.red = HSVCrosshairDetector("heuristic_spam", crosshair_cls_id, frame_hw, center_crop_hw,
+                                        out=self._dev[:3])
+        self.scope = ScopeCrosshairDetector(crosshair_cls_id, frame_hw, out=self._dev[3:])
 
-    def begin(self, rgb_frame_gpu: cp.ndarray, ready: cp.cuda.Event) -> None:
-        self._s_red.wait_event(ready)
-        self._s_scope.wait_event(ready)
-        with self._s_red:
-            self.red._launch_pipeline(self.red._crop(rgb_frame_gpu))
-        with self._s_scope:
-            self.scope.launch(self.scope._crop(rgb_frame_gpu))
+    def begin(self, rgb_frame_gpu: cp.ndarray) -> None:
+        self.red.launch(rgb_frame_gpu)
+        self.scope.launch(rgb_frame_gpu)
 
     def finish(self) -> np.ndarray:
-        red, scope = self.red, self.scope
-        self._s_red.wait_event(self._s_scope.record())
-        with self._s_red:
-            wsum, wy, wx, cx, cy, _, _, found = self._out.get()
+        self._result.fetch(self._dev, cp.cuda.get_current_stream())
+        wsum, wy, wx, cx, cy, _, _, found = self._result.wait()
         if found:
-            return scope._row(cx, cy, found)
-        if wsum > 0.0:
-            return _box_row((wx / wsum) * red._hs_stride_x + red._x0,
-                            (wy / wsum) * red._hs_stride_y + red._y0, self.crosshair_cls_id)
-        return np.empty((0, 6), dtype=np.float32)
+            return self.scope.row(cx, cy, found)
+        return self.red.row_from_sums(wsum, wy, wx)
 
     def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
-        self.begin(rgb_frame_gpu, cp.cuda.get_current_stream().record())
+        self.begin(rgb_frame_gpu)
         return self.finish()

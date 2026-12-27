@@ -1,17 +1,12 @@
 """Shared YOLO output decoding + NMS packing.
 
-Pure torch — cupy<->torch dlpack bridging stays at the call sites, which is what lets
-the single-image, patchified and cross-model NMS paths share one implementation.
+Pure torch, cupy<->torch dlpack bridging stays at the call site. The frame path uses
+gpu_nms.GpuNMS; this is its fallback (more candidates than it takes, or non-fp32 output)
+and the reference its kernels are checked against.
 
-Output format conventions:
-  raw:   (B, 4+nc, A) xywh anchor predictions from a YOLO head without NMS baked in.
-  baked: (B, max_det, 6) [x1,y1,x2,y2,conf,cls] zero-padded rows (conf==0) from an
-         engine exported with NMS.
-
-Both decoders conf-threshold with strict `>` and return flat
+raw: (B, 4+nc, A) xywh anchor predictions from a YOLO head without NMS baked in.
+decode_raw conf-thresholds with strict `>` and returns flat
 (boxes_xyxy (N,4), scores (N,), classes int64 (N,), batch_idx int64 (N,)).
-Callers handle the empty case (shapes differ per site) and any coordinate
-translation (e.g. SR patch origins) between decode and nms_pack.
 """
 
 import torch
@@ -34,18 +29,6 @@ def decode_raw(out_t: torch.Tensor, conf_threshold: float):
     cx, cy, w, h = boxes_xywh.unbind(-1)
     boxes_xyxy = torch.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], dim=-1)
     return boxes_xyxy, scores[mask], classes[mask], batch_idx[mask]
-
-
-def decode_baked(out_t: torch.Tensor, conf_threshold: float):
-    """(B, max_det, 6) xyxy zero-padded -> conf-masked flat (boxes_xyxy, scores, classes, batch_idx)."""
-    B, M, _ = out_t.shape
-    boxes_xyxy = out_t[..., :4].reshape(-1, 4)
-    scores = out_t[..., 4].reshape(-1)
-    classes = out_t[..., 5].reshape(-1).long()
-    batch_idx = torch.arange(B, device=out_t.device).repeat_interleave(M)
-
-    mask = scores > conf_threshold
-    return boxes_xyxy[mask], scores[mask], classes[mask], batch_idx[mask]
 
 
 def nms_pack(boxes_xyxy: torch.Tensor, scores: torch.Tensor, classes: torch.Tensor,

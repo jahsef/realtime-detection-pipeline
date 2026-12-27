@@ -17,7 +17,7 @@ import torch.nn as nn
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.aimbot.engine.hsv_crosshair import fused_red_mask_suppress
+from src.aimbot.engine.hsv_crosshair import red_mask_suppress
 from src.aimbot.utils.utils import log
 
 # root stays at INFO to suppress betterercam DEBUG spam; only our 'aimbot' logger goes to DEBUG.
@@ -113,13 +113,13 @@ while True:
 
     # 1) fused mask + row-suppression, one launch. the negative-stride BGR->RGB
     #    view falls back to an internal contiguous copy inside the helper.
-    cp_mask_filtered = fused_red_mask_suppress(
+    cp_mask_filtered = red_mask_suppress(
         frame_rgb_gpu,
         color_center=_HSV_COLOR_CENTER,
         color_range=_HSV_COLOR_RANGE,
         s_min=_HSV_S_MIN, s_max=_HSV_S_MAX,
         v_min=_HSV_V_MIN, v_max=_HSV_V_MAX,
-        ratio=RATIO_THRESHOLD, out=_mask_buf,
+        ratio=RATIO_THRESHOLD,
     )  # (H, W) bool
 
     # 2) opening (erosion -> dilation) -> density (avgpool x2) on torch

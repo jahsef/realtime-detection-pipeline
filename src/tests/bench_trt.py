@@ -3,7 +3,7 @@ TRT inference benchmark: yours (execute_async_v3 + CuPy) vs Ultralytics (execute
 
 Uses actual production code — no reimplementation:
   - Ultralytics: AutoBackend.forward() called directly
-  - Yours:       TensorRT_Engine.inference_cp() called directly
+  - Yours:       TensorRT_Engine.inference_np() called directly
 
 Edit ENGINE_PATH if needed.
 
@@ -95,7 +95,7 @@ if __name__ == "__main__":
     mine_im = cp.zeros((1, 3, H, W), dtype=INPUT_DTYPE)
 
     def mine_infer():
-        mine.inference_cp(mine_im)
+        mine.inference_np(mine_im)
 
     # execute_async_v3 with device sync instead of CuPy stream sync
     def mine_infer_devicesync():

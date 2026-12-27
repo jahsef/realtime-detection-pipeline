@@ -125,35 +125,6 @@ class TestRecovery:
         assert all(s == (0, 0) for s in tr.col("scaled")), "moved with no detections"
 
 
-class TestSRRouting:
-    """the sr path skips the base model, so anything outside the 80px crop is invisible
-    that frame. These check the system can still escape that state."""
-
-    def test_sr_path_engages_for_a_small_target(self, geom_cfg):
-        pipe = ScriptedPipeline([Target(still(CENTER + 10, CENTER), w=20, h=20)])
-        tr = run_scenario(geom_cfg, pipe, frames=20, ads=True)
-        assert "sr" in tr.col("route"), "never routed to the sr path"
-
-    def test_recovers_when_the_target_leaves_the_crop(self, geom_cfg):
-        """Locks small and centred, then the target steps outside the crop. The lock
-        must go stale and the scan path take back over."""
-        def step_out(f):
-            return (CENTER + 6, CENTER) if f < 8 else (CENTER + 70, CENTER + 30)
-        pipe = ScriptedPipeline([Target(step_out, w=20, h=20)])
-        tr = run_scenario(geom_cfg, pipe, frames=45, ads=True)
-        assert "sr" in tr.col("route")[:8], "sanity: should lock sr first"
-        assert "base" in tr.col("route")[10:], "never bailed back to the scan path"
-        assert tr.error()[-1] < 25, f"never re-acquired, ended {tr.error()[-1]:.1f}px out"
-
-    def test_releasing_ads_restores_the_scan_path(self, geom_cfg):
-        def step_out(f):
-            return (CENTER + 6, CENTER) if f < 8 else (CENTER + 70, CENTER + 30)
-        pipe = ScriptedPipeline([Target(step_out, w=20, h=20)])
-        tr = run_scenario(geom_cfg, pipe, frames=45, ads=False)
-        assert set(tr.col("route")) == {"base"}
-        assert tr.error()[-1] < 25
-
-
 class TestCrosshairReference:
     def test_reticle_offset_shifts_where_it_aims(self, geom_cfg):
         """With HSV bypass on, aim is measured from the reticle, not the window centre."""

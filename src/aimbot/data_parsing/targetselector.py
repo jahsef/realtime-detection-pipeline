@@ -1,8 +1,12 @@
 import numpy as np
 import math
+import logging
 from collections import OrderedDict
 from ..utils.utils import log
 from .distance import RidgeDistance
+
+_LOGGER = logging.getLogger('aimbot')
+_DEBUG = logging.DEBUG
 
 
 class RingBuffer2D:
@@ -18,10 +22,6 @@ class RingBuffer2D:
         self.buf[self.idx, 1] = y
         self.idx = (self.idx + 1) % self.capacity
 
-    def ordered(self) -> np.ndarray:
-        """(capacity, 2) copy ordered most-recent-first."""
-        return np.roll(self.buf, -self.idx, axis=0)[::-1]
-        
     @property
     def newest(self) -> np.ndarray:
         """Most recent entry as (2,) array."""
@@ -104,12 +104,9 @@ class TargetSelector:
     Per-frame target picking + ballistics for the aimbot.
 
     Public API (called from aimbot.py main loop):
-      - update_prev_detection(tracked_detections):
-          Refreshes self._prev_detection (the current top-priority enemy) and the LRU
-          (target_lru) every frame. Drives the precision-vs-base SR routing in
-          aimbot._run_detection_pipeline. Must be called every frame, independent of
-          whether aimbot is firing — see the docstring on update_prev_detection for
-          why splitting this out of get_deltas matters.
+      - refresh_target_memory(tracked_detections):
+          Runs the LRU pick (target_lru) every frame, firing or not, so the target the
+          aimbot sticks to is whatever has been on screen longest, not what it last aimed at.
       - get_deltas(filtered_detections) -> (dx, dy):
           The actual aimbot math. Re-picks the highest-priority enemy, applies head
           offset, predicts bullet drop, optionally adds momentum lead from the movement
@@ -122,12 +119,6 @@ class TargetSelector:
           latter on release. Affects FOV in distance/drop math.
 
     Internal state worth knowing about:
-      - _prev_detection: latest top-priority enemy row (10-col tracker output) or None.
-        Retained across frames where no fresh enemy is picked — pair with
-        _prev_detection_lifetime to know how stale it is.
-      - _prev_detection_lifetime: 0 = updated this frame, N = N frames since the
-        last fresh pick. Used by the sr hysteresis path so the pipeline
-        can keep cropping at the cached location for a configurable grace window.
       - target_lru: OrderedDict of recently-seen track_ids; used for "stick to oldest
         target" behavior with 50% hysteresis (see _get_highest_priority_target).
       - buffer (RingBuffer2D): rolling history of mouse deltas for lead prediction.
@@ -149,9 +140,7 @@ class TargetSelector:
         self.WMA_VELOCITY_THRESHOLD = 16 #soft gating, starts thresholding @ 0.5 of this threshold. the hard gate is the num u put here
         self.BASE_LEAD_SENS = 0.45
         self.LEAD_AGE_WARMUP_FRAMES = 12 # linear warmup: 0 lead at age 0, full lead at this age
-        self.TARGET_SWITCH_DECAY = 0.5 #keep 30% of old momentum when switching targets
-        self.LEAD_X_SCALE = 1.0
-        self.LEAD_Y_SCALE = 1.0#may want to lessen y momentum sometimes tbh
+        self.TARGET_SWITCH_DECAY = 0.5 #keep 50% of old momentum when switching targets
         self.LEAD_SENS_EMA_ALPHA = 0.33 # EMA smoothing for lead_sensitivity (lower = smoother)
         self.rsi_dampener = RSIDampener(periods=(32, 128, 512), k=1) #higher k = less dampening. lower k = higher dampening, can adversely put sens low at all times rather than damping effectively
         self._lead_sens_ema = self.BASE_LEAD_SENS
@@ -193,24 +182,21 @@ class TargetSelector:
         self.vfov_rad = 2 * np.arctan(np.tan(self.hfov_rad/2) * (self.screen_height/self.screen_width))
         # per-track range from box shape + history; see distance.py
         self.distance = RidgeDistance(screen_hw, self.hfov_rad, detection_window_dim)
+        self._tan_half_vfov = np.tan(self.vfov_rad / 2)
+        self._drop_zoom = None
+        self._drop_ppr = None
+        self._ts = cfg['targeting_settings']
 
         if not 1 <= self.WMA_WINDOW <= self.MOVEMENT_BUFFER_LENGTH:
             raise ValueError(f"WMA_WINDOW {self.WMA_WINDOW} must be in "
                              f"[1, {self.MOVEMENT_BUFFER_LENGTH}]")
         self.buffer = RingBuffer2D(self.MOVEMENT_BUFFER_LENGTH)
-        # ordered() is newest-first, so the WMA weights sit at the front and everything
-        # past WMA_WINDOW is zero — one ring, the dot product masks off the older tail
-        self.weights = np.zeros(self.MOVEMENT_BUFFER_LENGTH, dtype=np.float64)
+        # linear WMA over the newest WMA_WINDOW deltas, newest weighted n, oldest 1.
+        # stored oldest..newest so it dots the ring slice directly
         w = np.arange(self.WMA_WINDOW, 0, -1, dtype=np.float64)  # [n,n-1,...,1]
-        self.weights[:self.WMA_WINDOW] = w / w.sum()  # normalize
+        self._wma_w = (w / w.sum())[::-1].copy()
         self.target_lru = OrderedDict()
         self.last_target_id = None #for target-aware momentum decay
-        # last selected enemy detection row (10-col tracker output), or None.
-        # exposed for external precision-crop logic in aimbot main loop. retained
-        # across empty-pick frames so sr hysteresis can crop at the
-        # last known location; pair with _prev_detection_lifetime.
-        self._prev_detection = None
-        self._prev_detection_lifetime = 0  # 0 = updated this frame; N = N frames stale
         
 
     def _calculate_distance(self, detection):
@@ -231,8 +217,11 @@ class TargetSelector:
         return drop
 
     def _convert_to_screen_drop(self, real_drop, distance):
-        eff_vert_fov = 2 * np.atan(np.tan(self.vfov_rad / 2) / self.zoom)
-        pixels_per_radian = self.screen_height / eff_vert_fov
+        if self.zoom != self._drop_zoom:
+            eff_vert_fov = 2 * np.atan(self._tan_half_vfov / self.zoom)
+            self._drop_ppr = self.screen_height / eff_vert_fov
+            self._drop_zoom = self.zoom
+        pixels_per_radian = self._drop_ppr
         angular_drop_rad = real_drop / distance
         screen_drop = angular_drop_rad * pixels_per_radian
         return screen_drop
@@ -265,12 +254,10 @@ class TargetSelector:
 
     def _get_highest_priority_target(self, detections, crosshair):
 
+        closest, dist_closest = self._get_closest_detection(detections, crosshair)
+        lru = self.target_lru
         for detection in detections:
-            #if we have seen the target before (track_id)
-            #then 
-            if detection[4] in self.target_lru:
-                # get distance to this one vs closest
-                closest, dist_closest = self._get_closest_detection(detections, crosshair)
+            if detection[4] in lru:
                 dist_current = self._get_distance_to_crosshair(detection, crosshair)
                 
                 if dist_current < dist_closest * 1.5:  # 50% hysteresis
@@ -278,7 +265,6 @@ class TargetSelector:
                     return detection
         
         # fallback to closest if weve never seen the target before
-        closest, _ = self._get_closest_detection(detections, crosshair)
         self.target_lru[closest[4]] = True
         if len(self.target_lru) > 64:
             self.target_lru.popitem(last=False)
@@ -294,17 +280,17 @@ class TargetSelector:
         else:
             return (0,0)
         
-    def _get_crosshair(self,detections:np.ndarray) -> tuple[int,int]:
+    def _get_crosshair(self,detections:np.ndarray) -> tuple[float,float]:
         # pipeline (model_predict_crosshair / hsv_predict_crosshair flags) decides
         # whether cls=crosshair rows ever reach this function. if any are present,
         # use the closest-to-window-center; otherwise fall back to window center.
         crosshair_mask = detections[:,6]  == self.crosshair_cls_id
-        if np.count_nonzero(crosshair_mask) != 0:
+        if crosshair_mask.any():
             crosshair_detections = detections[crosshair_mask]
             closest_crosshair, _ = self._get_closest_detection(crosshair_detections,reference_point=self.detection_window_center)
             x1,y1,x2,y2 = closest_crosshair[:4]
-            crosshair = ((x1+x2)//2, (y1+y2)//2)
-            return crosshair
+            # true center, same as the enemy aim point; flooring biased aim up-left by up to 1 px
+            return ((x1+x2)/2, (y1+y2)/2)
 
         return self.detection_window_center
     
@@ -314,7 +300,7 @@ class TargetSelector:
         prioritize_oldest=True -> LRU + 50% hysteresis pick (mutates target_lru,
         falls back to closest internally); False -> plain closest-to-crosshair."""
         cls_mask = detections[:, 6] == self.target_cls_id
-        if np.count_nonzero(cls_mask) == 0:
+        if not cls_mask.any():
             return None
         enemies = detections[cls_mask]
         crosshair = self._get_crosshair(detections)
@@ -351,36 +337,16 @@ class TargetSelector:
             self.zoom = self.base_zoom + (self.final_zoom - self.base_zoom) * t
         # log(f'zoom: {self.zoom}', "DEBUG")
         
-    def update_prev_detection(self, detections: np.ndarray):
-        """
-        Refresh self._prev_detection from the latest tracker output. Call this every frame
-        from the main loop, regardless of whether aimbot is firing.
+    def refresh_target_memory(self, detections: np.ndarray):
+        """Run the LRU pick on the latest tracker output. Call every frame, firing or not.
 
-        Why this is separate from get_deltas:
-            _prev_detection drives the precision-vs-base routing in aimbot._run_detection_pipeline.
-            If we only mutated it inside get_deltas, it would only update when aimbot is active
-            AND there are enemies. That breaks the routing in a sticky way:
-              - precision triggers (small locked target),
-              - target is lost OR another, larger target becomes top priority on screen,
-              - get_deltas didn't run / wasn't reached for the new target,
-              - _prev_detection is still the old small one,
-              - the sr path keeps cropping a stale 80x80 region forever, base never gets a turn,
-                so we never re-detect the larger target globally to escape the state.
-            Pulling from the freshest tracker frame here guarantees the next branch decision
-            reflects what's actually on screen right now, not what we last aimed at.
+        get_deltas only runs while aiming, so without this the LRU would only learn about
+        targets while the aimbot is active, and "stick to the oldest target" would mean the
+        one last aimed at rather than the one on screen longest. Only matters with
+        prioritize_oldest, the only reader of target_lru.
         """
-        # On empty / no-enemy frames we INTENTIONALLY retain the previous pick and just
-        # tick the lifetime counter. The pipeline reads (_prev_detection, lifetime) and
-        # decides whether the stale lock is still in its hysteresis budget for routing.
-        # Always use highest-priority (LRU + hysteresis) regardless of prioritize_oldest cfg —
-        # routing only cares about "is there a small enemy worth precision-cropping", not which
-        # specific one we'd aim at.
-        selected = self._select_enemy(detections, prioritize_oldest=True) if len(detections) else None
-        if selected is None:
-            self._prev_detection_lifetime += 1
-        else:
-            self._prev_detection = selected[0]
-            self._prev_detection_lifetime = 0
+        if len(detections) and self._ts['prioritize_oldest']:
+            self._select_enemy(detections, prioritize_oldest=True)
 
     def get_deltas(self,detections:np.ndarray):
         """
@@ -388,13 +354,11 @@ class TargetSelector:
 
         [x1, y1, x2, y2, track_id, confidence, class_id, Strack idx, start_frame, last_frame]
         """
-        selected = self._select_enemy(detections, self.cfg['targeting_settings']['prioritize_oldest'])
+        ts_cfg = self._ts
+        selected = self._select_enemy(detections, ts_cfg['prioritize_oldest'])
         if selected is None:
             return (0,0) #no enemies
         highest_prio_enemy_detection, crosshair = selected
-
-        # NOTE: _prev_detection is NOT updated here. See update_prev_detection() — it's refreshed
-        # from the main loop every frame to keep precision/base routing unstuck.
 
         x1,y1,x2,y2 = highest_prio_enemy_detection[:4]
         h = y2 - y1
@@ -412,9 +376,8 @@ class TargetSelector:
             real_drop = self._calculate_bullet_drop(predicted_bullet_travel_time)
             screen_drop = self._convert_to_screen_drop(real_drop,predicted_dist)
             aim_y -= screen_drop
-            log(f'screen_drop: {screen_drop}', "DEBUG")
             #if leading target is on then predicting drop is almost definitely on
-            if self.cfg['targeting_settings']['lead_target']:
+            if ts_cfg['lead_target']:
                 #lead target function handles all the sensitivity lead scaling etc
                 unscaled_deltas = self._get_deltas((aim_x, aim_y), crosshair_xy=crosshair)
                 target_id = highest_prio_enemy_detection[4]
@@ -424,15 +387,18 @@ class TargetSelector:
                 aim_x += lead_pixels_x#sort of acts like a momentum factor while also leading shots
                 aim_y += lead_pixels_y
 
-            log(f'\npredicted dist: {predicted_dist}', "DEBUG")
-            log(f'predicted bullet travel time: {predicted_bullet_travel_time}', "DEBUG")
-            log(f'predicted screen drop:{screen_drop}', "DEBUG")
+            if _LOGGER.isEnabledFor(_DEBUG):
+                log(f'screen_drop: {screen_drop}', "DEBUG")
+                log(f'\npredicted dist: {predicted_dist}', "DEBUG")
+                log(f'predicted bullet travel time: {predicted_bullet_travel_time}', "DEBUG")
+                log(f'predicted screen drop:{screen_drop}', "DEBUG")
         aim_xy = (aim_x, aim_y) #since tuples immutable
         deltas = self._get_deltas(aim_xy,crosshair)
 
 
-        log(f'aim_xy: {aim_xy}', "DEBUG")
-        log(f'deltas: {deltas}', "DEBUG")
+        if _LOGGER.isEnabledFor(_DEBUG):
+            log(f'aim_xy: {aim_xy}', "DEBUG")
+            log(f'deltas: {deltas}', "DEBUG")
 
         return deltas
     
@@ -440,26 +406,33 @@ class TargetSelector:
         """
         Calculates lead offset based on tracked mouse velocity
 
-        raw_aim_xy is tuple of raw deltas
-
-        if tracking is too unstable, return (0,0) which is lead_x, lead_y
+        unscaled_deltas: raw (pre-sensitivity) deltas from crosshair to the aim point,
+        fed to the RSI dampener. Returns (lead_x, lead_y) in pixels.
         """
         # Target switch detection - decay old momentum when switching targets
         if target_id != self.last_target_id:
             self.buffer.decay(self.TARGET_SWITCH_DECAY)
-            log(f'target switch detected: {self.last_target_id} -> {target_id}, decayed buffer', "DEBUG")
+            if _LOGGER.isEnabledFor(_DEBUG):
+                log(f'target switch detected: {self.last_target_id} -> {target_id}, decayed buffer', "DEBUG")
             self.last_target_id = target_id
 
-        arr_buffer = self.buffer.ordered()
-
-        wma_velocity_x = (arr_buffer[:, 0] * self.weights).sum()
-        wma_velocity_y = (arr_buffer[:, 1] * self.weights).sum()
+        rb = self.buffer
+        n = self.WMA_WINDOW
+        i = rb.idx
+        if i >= n:
+            recent = rb.buf[i - n:i]
+        else:
+            recent = np.concatenate((rb.buf[i - n:], rb.buf[:i]))
+        v = self._wma_w @ recent
+        wma_velocity_x = v[0]
+        wma_velocity_y = v[1]
         wma_velocity = (wma_velocity_x**2 + wma_velocity_y**2)**(0.5)
         # soft gate: linear ramp from 1.0 at half threshold to 0.0 at full threshold, floor 0.25
         wma_factor = max(0.25, min(1.0, 2.0 * (1.0 - wma_velocity / self.WMA_VELOCITY_THRESHOLD)))
 
-        lead_pixels_x = wma_velocity_x * self.fps_tracker.get_fps() * predicted_bullet_travel_time #pixels/frame * frames/s * s => pixels
-        lead_pixels_y = wma_velocity_y * self.fps_tracker.get_fps() * predicted_bullet_travel_time
+        fps = self.fps_tracker.get_fps()
+        lead_pixels_x = wma_velocity_x * fps * predicted_bullet_travel_time #pixels/frame * frames/s * s => pixels
+        lead_pixels_y = wma_velocity_y * fps * predicted_bullet_travel_time
 
         rsi_factor = self.rsi_dampener.update(unscaled_deltas[0], unscaled_deltas[1])
 
@@ -473,91 +446,4 @@ class TargetSelector:
         self._lead_sens_ema += self.LEAD_SENS_EMA_ALPHA * (raw_lead_sens - self._lead_sens_ema)
         lead_sensitivity = self._lead_sens_ema
 
-        #BELOW IS USED FOR DEBUG INFO FOR GRAPHING LEAVE COMMENTED
-        # with open('./src/tests/dampening_factors.csv', 'a') as f:
-        #     f.write(f'{wma_factor},{rsi_factor},{age_factor},{raw_lead_sens},{lead_sensitivity},{wma_velocity},{lead_pixels_x},{lead_pixels_y},{unscaled_deltas[0]},{unscaled_deltas[1]}\n')
-        
-        lead_sensitivity_x = lead_sensitivity*self.LEAD_X_SCALE
-        lead_sensitivity_y = lead_sensitivity*self.LEAD_Y_SCALE
-        return (lead_pixels_x* lead_sensitivity_x, lead_pixels_y * lead_sensitivity_y)
-
-if __name__ == '__main__':
-    # python -m src.aimbot.data_parsing.targetselector
-    import time
-    import json
-    from pathlib import Path
-
-    config_path = Path.cwd() / "config" / "cfg.json"
-    with open(config_path) as f:
-        cfg = json.load(f)
-
-    class FakeFPS:
-        def get_fps(self): return 144.0
-
-    ts = TargetSelector(cfg=cfg, detection_window_dim=(640, 640), screen_hw=(1440, 2560), fps_tracker=FakeFPS())
-
-    # fake detections: 5 enemies + 1 crosshair,
-    # (n, 10) [x1,y1,x2,y2,track_id,conf,cls_id,strack_idx,start_frame,last_frame]
-    detections = np.array([
-        [100, 200, 130, 260, 1, 0.9, 0, 0, 0, 30],
-        [300, 150, 340, 230, 2, 0.85, 0, 1, 0, 30],
-        [200, 300, 225, 355, 3, 0.7, 0, 2, 10, 30],
-        [400, 100, 430, 170, 4, 0.8, 0, 3, 0, 30],
-        [150, 250, 180, 310, 5, 0.75, 0, 4, 20, 30],
-        [318, 318, 322, 322, 6, 0.95, 2, 5, 0, 30],
-    ], dtype=np.float32)
-
-    # fill buffer with some movement data
-    for i in range(48):
-        ts.buffer.push(np.sin(i * 0.3) * 2, np.cos(i * 0.3) * 1.5)
-
-    N_SAMPLES = 256
-    N_ITERS = 512
-
-    def bench(name, fn):
-        sprints = np.empty(N_SAMPLES)
-        for s in range(N_SAMPLES):
-            t0 = time.perf_counter_ns()
-            for _ in range(N_ITERS):
-                fn()
-            sprints[s] = (time.perf_counter_ns() - t0) / N_ITERS / 1e3
-        mean = sprints.mean()
-        std = sprints.std(ddof=1)
-        ci95 = 1.96 * std / np.sqrt(N_SAMPLES)
-        print(f"  {name:<35}: {mean:7.2f} ±{std:5.2f} µs  CI95=[{mean-ci95:.2f}, {mean+ci95:.2f}]")
-
-    enemy_dets = detections[detections[:, 6] == 0]
-    crosshair = (320, 320)
-
-    print(f"TargetSelector benchmarks  ({N_SAMPLES} sprints × {N_ITERS} iters)\n")
-
-    bench("RingBuffer2D.push",             lambda: ts.buffer.push(1.0, 2.0))
-    bench("RingBuffer2D.ordered",          lambda: ts.buffer.ordered())
-    bench("RingBuffer2D.decay",            lambda: ts.buffer.decay(0.3))
-    bench("_get_closest_detection",        lambda: ts._get_closest_detection(enemy_dets, crosshair))
-    bench("_get_highest_priority_target",  lambda: ts._get_highest_priority_target(enemy_dets, crosshair))
-    bench("_calculate_distance",           lambda: ts._calculate_distance(enemy_dets[0]))
-    bench("_get_crosshair",               lambda: ts._get_crosshair(detections))
-    bench("get_deltas",                    lambda: ts.get_deltas(detections))
-    bench("lead_target",                   lambda: ts.lead_target(predicted_bullet_travel_time=0.05, unscaled_deltas=(3.0, -2.0), target_id=1))
-
-    # ── lead_target internals breakdown ──
-    print(f"\nlead_target internals:\n")
-    arr_buf = ts.buffer.ordered()
-    diffs = arr_buf[:-1] - arr_buf[1:]
-    current_xy = np.array([5.0, -3.0])
-    current_norm = np.linalg.norm(current_xy)
-    recent = arr_buf[:8]
-
-    bench("  ordered()",                     lambda: ts.buffer.ordered())
-    bench("  zero_ratio",                    lambda: np.sum(np.all(arr_buf == 0, axis=1)))
-    bench("  jitter (diffs+sqrt+mean)",      lambda: np.sqrt((diffs**2)[:, 0].mean() + (diffs**2)[:, 1].mean()))
-    bench("  wma dot product",               lambda: (arr_buf[:, 0] * ts.weights).sum())
-    def _cos_sim_vec():
-        dots = recent @ current_xy
-        norms = np.linalg.norm(recent, axis=1) * current_norm + 1e-6
-        return (dots / norms).mean()
-    bench("  cos_sim (8-frame vectorized)",  _cos_sim_vec)
-    bench("  np.linalg.norm (single)",       lambda: np.linalg.norm(current_xy))
-    bench("  np.dot (single 2d)",            lambda: np.dot(current_xy, recent[0]))
-    bench("  np.exp (dampening)",            lambda: np.exp(-0.5))
+        return (lead_pixels_x * lead_sensitivity, lead_pixels_y * lead_sensitivity)

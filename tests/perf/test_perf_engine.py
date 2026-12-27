@@ -17,14 +17,14 @@ pytestmark = [pytest.mark.perf, pytest.mark.gpu, pytest.mark.engine]
 class TestPipeline:
     def test_scan_path(self, perf, pipeline, gpu_frame, cuda_sync):
         perf.record("pipeline.run [base + hsv]",
-                    hot_trials(lambda: pipeline.run(gpu_frame, False, None, 0),
+                    hot_trials(lambda: pipeline.run(gpu_frame),
                                iters=100, warm=60, sync=cuda_sync),
-                    group="pipeline", note="no ADS / no lock")
+                    group="pipeline", note="detector + hsv")
 
     def test_base_inference_alone(self, perf, pipeline, gpu_frame, cuda_sync):
         pp = pipeline.base_model._preprocess_cp(gpu_frame)
-        perf.record("trt base inference_cp",
-                    hot_trials(lambda: pipeline.base_model.model.inference_cp(pp),
+        perf.record("trt base inference_np",
+                    hot_trials(lambda: pipeline.base_model.model.inference_np(pp),
                                iters=100, warm=60, sync=cuda_sync),
                     group="pipeline", note="detector only, no hsv")
 
@@ -34,10 +34,10 @@ class TestPipeline:
         pp = pipeline.base_model._preprocess_cp(gpu_frame)
 
         def trt_only():
-            cp.asnumpy(pipeline.base_model.model.inference_cp(pp))
+            pipeline.base_model.model.inference_np(pp)
 
         def trt_plus_hsv():
-            cp.asnumpy(pipeline.base_model.model.inference_cp(pp))
+            pipeline.base_model.model.inference_np(pp)
             pipeline.hsv_detector.detect(gpu_frame)
 
         a = hot_trials(trt_only, iters=60, warm=40, sync=cuda_sync)

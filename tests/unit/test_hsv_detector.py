@@ -24,7 +24,7 @@ from src.aimbot.engine.hsv_crosshair import (  # noqa: E402
     _HSV_V_MAX,
     _HSV_V_MIN,
     HSVCrosshairDetector,
-    fused_red_mask_suppress,
+    red_mask_suppress,
 )
 from tests.support.fakes import crosshair_frame, nametag_bar  # noqa: E402
 
@@ -62,7 +62,7 @@ class _ReferenceHeuristicSpam:
         self.stride_y, self.stride_x = roi_h / self.dh, roi_w / self.dw
 
     def __call__(self, roi_cp):
-        mask = fused_red_mask_suppress(
+        mask = red_mask_suppress(
             roi_cp, _HSV_COLOR_CENTER, _HSV_COLOR_RANGE, s_min=_HSV_S_MIN,
             v_min=_HSV_V_MIN, s_max=_HSV_S_MAX, v_max=_HSV_V_MAX,
             ratio=_HS_RATIO_THRESHOLD)
@@ -177,13 +177,6 @@ class TestHeuristicSpam:
         det = make_detector()
         assert (det._hs_dh, det._hs_dw) == (60, 60)
         assert det._hs_stride_y == pytest.approx(4.0)
-
-    def test_reuses_its_mask_buffer(self):
-        det = make_detector()
-        before = det._hs_mask_buf.data.ptr
-        for _ in range(3):
-            det.detect(frame_with_reticle_at(320, 320))
-        assert det._hs_mask_buf.data.ptr == before
 
     def test_survives_a_nametag_false_positive(self):
         """A wide thin nametag bar 30px above the reticle must not drag the centroid

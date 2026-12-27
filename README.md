@@ -35,15 +35,7 @@ Ultralytics BYTETracker is quite slow, eating up 1 ms when inference can be as f
 
 # Small object detection
 
-With many object detection models struggling with small objects, I sought a way to improve detection without modifying our architecture to satisfy real time constraints and limit engineering scope. Given the real time usage of this project, we can leverage temporal priors and split detection across three tiers, routed per frame:
-
-* **base**: full-frame detector at capture resolution. Cheap, runs every frame, catches anything big enough.
-* **scan SR**: while scanning, the capture region is patchified and batch those frames for super resolution and re-detect with a 'scan SR' model, then union with base under a shared NMS, recovering small objects the base model misses.
-* **precision SR**: once a small target is locked, we crop a tight window around it, super resolve just that crop, and detect with a model trained on super resolution crops, for maximum detail where it actually matters.
-
-*SR = Super resolution*
-
-Routing is mutually exclusive per frame: scanning runs base / base + scan SR. A locked small target switches to precision SR on its crop, sufficiently large targets deferred to base model only. A temporal hysteresis budget keeps the precision crop at the last known location for a few frames to survive flickery detections. Note that scan SR compute (typically 16 - 64 patches from the capture region) is tractable because of TensorRT optimizations and because of high fps tracking only being needed for when a target is locked onto, not when scanning for targets.
+An earlier version routed small targets through super resolution (SR) models: a batched "scan SR" pass over patches of the capture region while scanning, and a "precision SR" crop around a locked small target, with a short hysteresis budget to ride out flicker. It worked, but it never paid for its compute and code next to a better trained base model, and it has been removed. Everything now runs one full-frame detector per frame.
 
 # HSV object detection
 

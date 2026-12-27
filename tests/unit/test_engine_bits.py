@@ -7,7 +7,7 @@ cp = pytest.importorskip("cupy")
 torch = pytest.importorskip("torch")
 
 from src.aimbot.engine.model import Model  # noqa: E402
-from src.aimbot.engine.yolo_decode import decode_baked, decode_raw, nms_pack  # noqa: E402
+from src.aimbot.engine.yolo_decode import decode_raw, nms_pack  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -94,22 +94,6 @@ class TestDecodeRaw:
         t = self._pred([[10, 10, 4, 4]], [[0.01, 0.02]])
         boxes, scores, classes, _ = decode_raw(t, 0.25)
         assert boxes.numel() == 0 and scores.numel() == 0 and classes.numel() == 0
-
-
-class TestDecodeBaked:
-    def test_drops_zero_padded_rows(self):
-        out = torch.zeros((1, 4, 6), device="cuda")
-        out[0, 0] = torch.tensor([10, 20, 30, 40, 0.9, 1.0], device="cuda")
-        boxes, scores, classes, _ = decode_baked(out, 0.25)
-        assert boxes.shape == (1, 4)
-        np.testing.assert_allclose(boxes.cpu().numpy(), [[10, 20, 30, 40]])
-        assert classes.item() == 1 and classes.dtype == torch.int64
-
-    def test_boxes_pass_through_as_xyxy(self):
-        out = torch.zeros((1, 1, 6), device="cuda")
-        out[0, 0] = torch.tensor([1, 2, 3, 4, 0.5, 0.0], device="cuda")
-        boxes, _, _, _ = decode_baked(out, 0.25)
-        np.testing.assert_allclose(boxes.cpu().numpy(), [[1, 2, 3, 4]])
 
 
 class TestNmsPack:

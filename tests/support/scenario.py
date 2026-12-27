@@ -53,45 +53,16 @@ def linear(x0, y0, dx=0.0, dy=0.0):
 
 
 class ScriptedPipeline:
-    """Stands in for DetectionPipeline, reproducing the routing decision that governs
-    what the detector can SEE.
+    """Stands in for DetectionPipeline: every visible target is detected, plus an optional
+    HSV reticle row that bypasses the tracker."""
 
-    The consequence that matters behaviourally: on the sr path the base model is
-    skipped, so anything outside the crop is invisible that frame. Mirrors
-    DetectionPipeline._run_engine_path.
-    """
-
-    def __init__(self, targets, crop=80, bb_thresh=48, hysteresis=2,
-                 reticle=None):
+    def __init__(self, targets, reticle=None):
         self.targets = targets
-        self.crop, self.bb_thresh, self.hysteresis = crop, bb_thresh, hysteresis
         self.reticle = reticle          # (x, y) in view coords, or None
         self.frame = 0
-        self.route = []                 # "sr" / "base" per frame
 
-    def _visible_boxes(self, view):
-        return [t.box(self.frame, view) for t in self.targets if t.visible(self.frame)]
-
-    def run(self, view, ads, locked, locked_lifetime):
-        boxes = self._visible_boxes(view)
-        route = "base"
-        if ads and locked is not None:
-            side = max(locked[2] - locked[0], locked[3] - locked[1])
-            if side < self.bb_thresh and locked_lifetime <= self.hysteresis:
-                route = "sr"
-        if route == "sr":
-            cx = (locked[0] + locked[2]) * 0.5
-            cy = (locked[1] + locked[3]) * 0.5
-            x0 = max(0, min(CAPTURE - self.crop, round(cx - self.crop / 2)))
-            y0 = max(0, min(CAPTURE - self.crop, round(cy - self.crop / 2)))
-            inside = []
-            for b in boxes:
-                bx, by = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
-                if x0 <= bx < x0 + self.crop and y0 <= by < y0 + self.crop:
-                    inside.append(b)
-            boxes = inside
-        self.route.append(route)
-
+    def run(self, view):
+        boxes = [t.box(self.frame, view) for t in self.targets if t.visible(self.frame)]
         bypass = np.empty((0, 6), dtype=np.float32)
         if self.reticle is not None:
             rx, ry = self.reticle
@@ -133,10 +104,7 @@ def run_scenario(cfg, pipeline, frames=30, ads=True, active=True, primary=0):
     trace = Trace()
     for f in range(frames):
         pipeline.frame = f
-        with bot._route_lock:
-            locked = ts._prev_detection
-            lifetime = ts._prev_detection_lifetime
-        dets, bypass = pipeline.run(view, ads, locked, lifetime)
+        dets, bypass = pipeline.run(view)
 
         results = dets.copy()
         if len(results):
@@ -159,7 +127,7 @@ def run_scenario(cfg, pipeline, frames=30, ads=True, active=True, primary=0):
 
         trace.add(frame=f, raw=raw, scaled=scaled, view=view.copy(), error=err,
                   err_x=float(ex), err_y=float(ey),
-                  route=pipeline.route[-1], n_dets=len(dets), n_tracked=len(tracked))
+                  n_dets=len(dets), n_tracked=len(tracked))
     return trace
 
 

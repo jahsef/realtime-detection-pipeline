@@ -21,17 +21,13 @@ _CFG = {
         "continuous_pull_down": False,
         "mouse_thread_config": {"poll_hz": 1000, "drain_alpha": 0.2, "min_step_px": 1.0, "output_alpha": 0.5},
     },
-    "other": {"inactive_throttle_ms": 10, "async_pipeline": False},
+    "other": {"inactive_throttle_ms": 10},
     "display_settings": {"monitor_idx": 0},
     "model": {
         "base_dir": "data/models/",
         "base_filename": "base_models/26s_sslr9_640x640_stripped.engine",
-        "scan_sr_bundle": "",
-        "sr_model": "",
-        "sr_hysteresis_frames": 2,
         "pt_hw_capture": [320, 320],
         "conf_threshold": 0.25,
-        "union_nms_iou": 0.25,
     },
     "sensitivity_settings": {
         "max_deltas": 256,
@@ -81,7 +77,7 @@ def engine_cfg() -> dict:
     GPU and TensorRT version, so only the live config knows which one this machine has."""
     cfg = default_cfg()
     live = json.loads(LIVE_CFG.read_text())["model"]
-    for k in ("base_dir", "base_filename", "sr_model"):
+    for k in ("base_dir", "base_filename"):
         cfg["model"][k] = live[k]
     return cfg
 

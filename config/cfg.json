@@ -1,7 +1,6 @@
 {
-    "IMPORTANT1": "base_model = always-on detector. sr_model may be empty to disable.",
+    "IMPORTANT1": "base_model = the detector.",
     "IMPORTANT2": "pt_hw_capture only for pytorch models",
-    "IMPORTANT3": "sr_model replaces base when ADS w/ locked small target, cropping around the lock. scan_sr is deprecated for now.",
     "logging": {
         "logging_level": "INFO",
         "print_fps": true
@@ -28,9 +27,7 @@
         }
     },
     "other": {
-        "inactive_throttle_ms": 10,
-        "_doc_async_pipeline": "3-stage threaded loop. gain scales with camera.grab() cost; ~+6% fps typical",
-        "async_pipeline": true
+        "inactive_throttle_ms": 10
     },
     "display_settings": {
         "monitor_idx": 0
@@ -38,16 +35,8 @@
     "model": {
         "base_dir": "data/models/",
         "base_filename": "base_models/26s_sslr9_640x640_stripped.engine",
-        "_doc_scan_sr_bundle": "deprecated, planned to return",
-        "scan_sr_bundle": "sr_model_b1_engine.pt",
-        "_doc_sr_model": "SRModel .pt from src.sr.export. crop size, scale and bb threshold come off the model ex: data/models/sr/sr_model_b1_engine.pt",
-	"_doc_sr_model" : "ex model: data/models/sr_models/sr_model_b1_engine.pt",
-        "sr_model": "data/models/sr_models/sr_model_b1_engine.pt",
-        "_doc_sr_hysteresis_frames": "if the sr lock is missed for up to N frames, keep cropping at last known location instead of bailing to scan. 0 = disabled.",
-        "sr_hysteresis_frames": 2,
         "pt_hw_capture": [320, 320],
-        "conf_threshold": 0.325,
-        "union_nms_iou": 0.25
+        "conf_threshold": 0.325
     },
     "sensitivity_settings": {
         "max_deltas": 256,

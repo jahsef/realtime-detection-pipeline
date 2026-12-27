@@ -90,7 +90,7 @@ if __name__ == "__main__":
         # fork preprocess: transfer first, layout + BGR->RGB on GPU
         im = torch.from_numpy(frame_np).to(device, non_blocking=True).unsqueeze(0)
         im = im.permute(0, 3, 1, 2).flip(1).contiguous().float().div_(255.0)
-        mine.model.inference_cp(cp.asarray(im))
+        mine.model.inference_np(cp.asarray(im))
 
     def cupy_preprocess_only():
         mine._preprocess_cp(frame_cp)

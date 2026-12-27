@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 from src.aimbot import bootstrap
-from src.aimbot.aimbot import _Slot
 from src.aimbot.data_parsing import targetselector
 from src.aimbot.engine.tracker_adapter import crosshair_rows_to_tracked
 from tests.perf.conftest import hot_trials
@@ -53,9 +52,10 @@ class TestTargetSelector:
             t.update_movement_buffer((3, -2))
         return t
 
-    def test_update_prev_detection(self, perf, ts, tracked):
-        record(perf, "targetselector.update_prev_detection",
-               lambda: ts.update_prev_detection(tracked), iters=500, warm=200)
+    def test_refresh_target_memory(self, perf, ts, tracked):
+        ts._ts = dict(ts._ts, prioritize_oldest=True)
+        record(perf, "targetselector.refresh_target_memory",
+               lambda: ts.refresh_target_memory(tracked), iters=500, warm=200)
 
     def test_get_deltas(self, perf, ts, tracked):
         record(perf, "targetselector.get_deltas",
@@ -65,10 +65,6 @@ class TestTargetSelector:
         record(perf, "targetselector.lead_target",
                lambda: ts.lead_target(0.05, (3, -2), target_id=1, track_age=64),
                iters=500, warm=200)
-
-    def test_ring_buffer_ordered(self, perf, ts):
-        record(perf, "targetselector.buffer.ordered", ts.buffer.ordered,
-               iters=2000, warm=500)
 
 
 class TestPlumbing:
@@ -81,16 +77,6 @@ class TestPlumbing:
         mm = bootstrap.create_mousemover(cfg)
         record(perf, "mousemover.move_mouse_humanized (win32 stubbed)",
                lambda: mm.move_mouse_humanized(12.0, -7.0), iters=2000, warm=500)
-
-    def test_slot_handoff_roundtrip(self, perf):
-        """Cost the async pipeline pays per stage boundary."""
-        s = _Slot()
-
-        def roundtrip():
-            s.put(1)
-            s.get()
-
-        record(perf, "_Slot.put+get roundtrip", roundtrip, iters=5000, warm=1000)
 
 
 class TestInput:

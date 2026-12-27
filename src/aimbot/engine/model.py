@@ -24,7 +24,34 @@ void hwc_u8_to_nchw_f32_div255(const unsigned char* __restrict__ src,
 }
 """, "hwc_u8_to_nchw_f32_div255")
 
+# Capture and preprocess in one pass, straight off kwingrab's mapped screen texture: each thread
+# reads 4 RGBA texels and writes them as 3 packed u32 of the owned RGB frame plus one float4 per
+# CHW plane of the engine input. Same /255 as above, so the engine sees identical input.
+_CAPTURE_KERNEL = cp.RawKernel(r"""
+extern "C" __global__
+void rgba_tex_to_rgb_nchw(cudaTextureObject_t t, unsigned int* __restrict__ rgb,
+                          float* __restrict__ chw, const int H, const int W) {
+    int q = blockIdx.x * blockDim.x + threadIdx.x;  // W % 4 == 0
+    int hw = H * W;
+    if (q * 4 >= hw) return;
+    int i = q * 4, y = i / W, x = i - y * W;
+    uchar4 a = tex2D<uchar4>(t, x, y), b = tex2D<uchar4>(t, x + 1, y);
+    uchar4 c = tex2D<uchar4>(t, x + 2, y), d = tex2D<uchar4>(t, x + 3, y);
+    unsigned int* o = rgb + q * 3;
+    o[0] = a.x | (a.y << 8) | (a.z << 16) | (b.x << 24);
+    o[1] = b.y | (b.z << 8) | (c.x << 16) | (c.y << 24);
+    o[2] = c.z | (d.x << 8) | (d.y << 16) | (d.z << 24);
+    const float k = 1.0f / 255.0f;
+    *(float4*)(chw + i) = make_float4(a.x * k, b.x * k, c.x * k, d.x * k);
+    *(float4*)(chw + hw + i) = make_float4(a.y * k, b.y * k, c.y * k, d.y * k);
+    *(float4*)(chw + 2 * hw + i) = make_float4(a.z * k, b.z * k, c.z * k, d.z * k);
+}
+""", "rgba_tex_to_rgb_nchw")
+
 class Model:
+    _fused = None      # grab() decides on first use whether the camera supports it
+    _ingested = None   # frame whose pixels grab() already wrote into the engine input
+
     def __init__(self,model_path:Path,hw_capture:tuple[int,int],conf_threshold:float = 0.25):
         """_summary_
 
@@ -75,8 +102,42 @@ class Model:
             raise Exception('big no no happened this should never execute, model was probably not loaded correctly')
         return results
 
+    def grab(self, camera) -> cp.ndarray | None:
+        """Newest camera frame as (H, W, 3) uint8 RGB, or None if nothing new arrived.
+
+        With a camera that can lend out its mapped frame (kwingrab's grab_into) and an engine
+        taking fp32 NCHW at the frame's size, one kernel writes both an owned, contiguous RGB
+        frame and the engine input, so the raw capture is never copied out and the following
+        inference skips preprocessing. Anything else falls back to camera.grab().
+        """
+        if self._fused is None:
+            engine_in = getattr(self.model, 'input_buffer', None)
+            h, w = getattr(camera, 'height', 0), getattr(camera, 'width', 0)
+            self._fused = (hasattr(camera, 'grab_into') and getattr(camera, 'cuda', False)
+                           and engine_in is not None and engine_in.dtype == cp.float32
+                           and engine_in.shape == (1, 3, h, w) and w % 4 == 0)
+            if self._fused:
+                # two, so the previous frame stays valid for whoever still holds it
+                self._frames = [cp.empty((h, w, 3), dtype=cp.uint8) for _ in range(2)]
+                self._fi = 0
+        if not self._fused:
+            return camera.grab()
+        out = self._frames[self._fi]
+        engine_in = self.model.input_buffer
+        h, w = out.shape[:2]
+        grid = ((h * w // 4 + 255) // 256,)
+        if not camera.grab_into(lambda tex: _CAPTURE_KERNEL(
+                grid, (256,), (np.uint64(tex), out, engine_in, np.int32(h), np.int32(w)))):
+            return None
+        self._fi ^= 1
+        self._ingested = out
+        return out
+
     def _preprocess_cp(self, frame: cp.ndarray) -> cp.ndarray:
         """frame: (H, W, 3) cp.uint8. Returns (1, 3, H, W) cp.float32."""
+        if frame is self._ingested:  # grab() already wrote it into the engine input
+            return self.model.input_buffer
+        self._ingested = None  # the engine input is about to hold something else
         assert frame.dtype == cp.uint8 and frame.ndim == 3 and frame.shape[2] == 3
         H, W, _ = frame.shape
         engine_in = getattr(getattr(self, 'model', None), 'input_buffer', None)
@@ -106,21 +167,3 @@ class Model:
         )
 
         return results
-
-if __name__ == '__main__':
-    #python -m src.aimbot.engine.model
-    import sys
-    import numpy as np
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).parent.parent.parent))
-
-    ENGINE_PATH = Path("data/models/pf_1550img_11s/weights/640x640_stripped.engine")
-
-    model = Model(model_path=ENGINE_PATH, hw_capture=(640, 640))
-    H, W = model.hw_capture
-
-    frame_cp = cp.asarray(np.random.randint(0, 255, (H, W, 3), dtype=np.uint8))
-
-    result = model.inference(frame_cp)
-    print(f"output shape: {result.shape}")
-    print(f"output: {result}")

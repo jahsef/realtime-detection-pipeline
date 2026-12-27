@@ -109,90 +109,17 @@ _GAUSS_EDGE_FACTOR = 1.665  # sqrt(2 * ln(4))
 _HS_RATIO_THRESHOLD = 1.5
 
 
-# Single-block fused kernel: HSV red-mask + row/col sums + row-suppression in ONE
-# launch. Row/col sums are a global reduction over the mask, so a single launch needs
-# a barrier between "compute mask + sums" and "apply suppression"; with gridDim.x == 1
-# a block-wide __syncthreads() is that barrier and no cooperative-launch support is
-# required. One block grid-strides the whole ROI — single-SM only, fine for the fixed
-# small ROI (240x240); init asserts the size cap. HSV math is identical to
-# _RED_MASK_KERNEL; sums are over the PRE-suppression mask and the
-# (float) row_sum > ratio * col_sum compare is exact for counts < 2^24.
-_FUSED_MASK_SUPPRESS_KERNEL = cp.RawKernel(r"""
-extern "C" __global__
-void fused_red_mask_row_suppress(const unsigned char* __restrict__ rgb,
-                                 unsigned char* __restrict__ mask,
-                                 const int H,
-                                 const int W,
-                                 const int src_pitch_px,
-                                 const int color_center,
-                                 const int color_range,
-                                 const int s_min,
-                                 const int v_min,
-                                 const int s_max,
-                                 const int v_max,
-                                 const float ratio) {
-    extern __shared__ int smem[];
-    int* row_sum = smem;       // H ints
-    int* col_sum = smem + H;   // W ints
-
-    const int n = H * W;
-
-    for (int i = threadIdx.x; i < H + W; i += blockDim.x) smem[i] = 0;
-    __syncthreads();
-
-    // phase A: per-pixel HSV mask + shared-memory sums of the pre-suppression mask.
-    // rgb may be a strided view of the full frame: row y starts at y * src_pitch_px px.
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        int y = i / W;
-        int x = i % W;
-        int base = (y * src_pitch_px + x) * 3;
-        unsigned char r = rgb[base + 0];
-        unsigned char g = rgb[base + 1];
-        unsigned char b = rgb[base + 2];
-
-        unsigned char mx = r > g ? r : g; if (b > mx) mx = b;
-        unsigned char mn = r < g ? r : g; if (b < mn) mn = b;
-
-        unsigned char m = 0;
-        int v = mx;
-        if (v >= v_min && v <= v_max) {
-            int diff = mx - mn;
-            int s = (mx == 0) ? 0 : (diff * 255) / mx;
-            if (s >= s_min && s <= s_max && diff != 0) {
-                // OpenCV hue scale: degrees / 2 -> [0, 180).
-                // 30 == 60/2 (factor that absorbs the /2 into the numerator).
-                int h;
-                if (mx == r)       h = (30 * (g - b)) / diff;
-                else if (mx == g)  h = 60 + (30 * (b - r)) / diff;
-                else               h = 120 + (30 * (r - g)) / diff;
-                if (h < 0) h += 180;
-
-                int d = h - color_center;
-                if (d < 0) d = -d;
-                if (d > 90) d = 180 - d;
-                m = (2 * d <= color_range) ? 1 : 0;
-            }
-        }
-        mask[i] = m;
-        if (m) {
-            atomicAdd(&row_sum[y], 1);
-            atomicAdd(&col_sum[x], 1);
-        }
-    }
-    __syncthreads();
-
-    // phase B: zero pixels whose row is more than ratio*col wider than the column is tall.
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        if (mask[i]) {
-            int y = i / W;
-            int x = i % W;
-            if ((float)row_sum[y] > ratio * (float)col_sum[x]) mask[i] = 0;
-        }
-    }
-}
-""", "fused_red_mask_row_suppress")
-
-_FUSED_BLOCK_THREADS = 1024
+def red_mask_suppress(rgb_gpu: cp.ndarray, color_center: int, color_range: int,
+                      s_min: int, v_min: int, s_max: int = 255, v_max: int = 255,
+                      ratio: float = _HS_RATIO_THRESHOLD) -> cp.ndarray:
+    """heuristic_spam's front end in plain cupy: the red mask with row-suppression applied,
+    i.e. pixels whose row holds more than `ratio` x as many mask pixels as their column are
+    dropped. The pipeline kernel does this internally; this is the readable version for
+    tests and dev scripts. (H, W, 3) uint8 -> (H, W) bool."""
+    m = cupy_red_mask(rgb_gpu, color_center, color_range, s_min, v_min, s_max, v_max)
+    rows = m.sum(axis=1, dtype=cp.int32).astype(cp.float32)
+    cols = m.sum(axis=0, dtype=cp.int32).astype(cp.float32)
+    return m & ~(rows[:, None] > cp.float32(ratio) * cols[None, :])
 
 
 # Whole heuristic_spam path in ONE multi-block launch: HSV mask -> row-suppress -> opening
@@ -401,51 +328,122 @@ void hsv_crosshair_pipeline(const unsigned char* __restrict__ rgb,
 
 
 
-def fused_red_mask_suppress(rgb_gpu: cp.ndarray, color_center: int, color_range: int,
-                            s_min: int, v_min: int, s_max: int = 255, v_max: int = 255,
-                            ratio: float = _HS_RATIO_THRESHOLD,
-                            out: cp.ndarray | None = None,
-                            validate_device: bool = True) -> cp.ndarray:
-    """rgb_gpu: (H, W, 3) cp.uint8 RGB. A basic row/col slice of a larger frame is
-    consumed in place via its row pitch (no copy); any other layout (e.g. a
-    negative-stride BGR->RGB flip) falls back to one ascontiguousarray copy.
+# Same chain as _FUSED_PIPELINE_KERNEL, but the HSV mask and the full row/col sums are computed
+# once grid-wide (every pixel evaluated once) and shared through a cooperative grid.sync(),
+# instead of every block recounting the 46 full rows and cols its region touches. Still one
+# launch and one 24-byte result; ~3.5x faster at a 240x240 ROI. A cooperative grid must be
+# co-resident (68 blocks of 512 on a 2060S), so ROIs over ~320 px fall back to the original.
+_COOP_SRC = _FUSED_PIPELINE_KERNEL.code
+_COOP_SRC = (r"""
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+""" + _COOP_SRC[:_COOP_SRC.index('extern "C"')] + r"""
+extern "C" __global__
+void hsv_crosshair_pipeline_coop(const unsigned char* __restrict__ rgb,
+                            const float* __restrict__ weights,
+                            double* __restrict__ partials,
+                            unsigned int* __restrict__ ticket,
+                            double* __restrict__ out,
+                            unsigned char* __restrict__ gmask,
+                            int* __restrict__ grs, int* __restrict__ gcs,
+                            const int H, const int W,
+                            const int H1, const int W1,
+                            const int H2, const int W2,
+                            const int pitch,
+                            const int color_center, const int color_range,
+                            const int s_min, const int v_min, const int s_max, const int v_max,
+                            const float ratio) {
+    __shared__ int rs[MR], cs[MR];
+    __shared__ unsigned char m[MR * MR];
+    __shared__ unsigned char e[ER * ER];
+    __shared__ unsigned char o[OR * OR];
+    __shared__ float d1[R1 * R1];
+    __shared__ double warp_acc[3 * 32];
+    __shared__ bool is_last;
 
-    Returns (H, W) cp.bool_: red mask with row-suppression applied, in ONE kernel
-    launch (see _FUSED_MASK_SUPPRESS_KERNEL). `out` is an optional pre-allocated
-    (H, W) uint8 buffer so hot paths never allocate. validate_device=False skips
-    the per-call shared-mem/block-size asserts for callers that checked at init.
-    """
-    assert rgb_gpu.dtype == cp.uint8 and rgb_gpu.ndim == 3 and rgb_gpu.shape[2] == 3
-    h, w = int(rgb_gpu.shape[0]), int(rgb_gpu.shape[1])
-    shared_bytes = (h + w) * 4
-    if validate_device:
-        attrs = cp.cuda.Device().attributes
-        assert shared_bytes <= attrs['MaxSharedMemoryPerBlock'], (
-            f"ROI {h}x{w} needs {shared_bytes} B shared mem, "
-            f"device block limit is {attrs['MaxSharedMemoryPerBlock']} B"
-        )
-        assert attrs['MaxThreadsPerBlock'] >= _FUSED_BLOCK_THREADS
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const int Y0 = blockIdx.y * TD, X0 = blockIdx.x * TD;
+    const int my0 = 4 * Y0 - 5, mx0 = 4 * X0 - 5;
+    const int ey0 = my0 + 1, ex0 = mx0 + 1;
+    const int oy0 = my0 + 2, ox0 = mx0 + 2;
+    const int r1y0 = 2 * Y0 - 1, r1x0 = 2 * X0 - 1;
+    const int nblocks = gridDim.x * gridDim.y, bid = blockIdx.y * gridDim.x + blockIdx.x;
 
-    s0, s1, s2 = rgb_gpu.strides
+    // phase 1: every pixel once, grid-wide
+    const int n = H * W;
+    for (int i = bid * nt + tid; i < n; i += nblocks * nt) {
+        int y = i / W, x = i - y * W;
+        unsigned char v = hsv_mask(rgb, y, x, pitch, color_center, color_range, s_min, v_min, s_max, v_max);
+        gmask[i] = v;
+        if (v) { atomicAdd(&grs[y], 1); atomicAdd(&gcs[x], 1); }
+    }
+    cg::this_grid().sync();
+
+    for (int i = tid; i < MR; i += nt) {
+        int y = my0 + i, x = mx0 + i;
+        rs[i] = (y >= 0 && y < H) ? __ldcg(grs + y) : 0;
+        cs[i] = (x >= 0 && x < W) ? __ldcg(gcs + x) : 0;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < MR * MR; i += nt) {
+        int r = i / MR, c = i - r * MR, y = my0 + r, x = mx0 + c;
+        unsigned char v = 0;
+        if (y >= 0 && y < H && x >= 0 && x < W) {
+            v = __ldcg(gmask + y * W + x);
+            if (v && (float)rs[r] > ratio * (float)cs[c]) v = 0;
+        }
+        m[i] = v;
+    }
+    __syncthreads();
+
+""" + _COOP_SRC[_COOP_SRC.index("    // erosion, 2x2"):].replace(
+    "    if (!is_last || tid != 0) return;",
+    "    if (!is_last) return;\n    for (int i = tid; i < H; i += nt) grs[i] = 0;\n"
+    "    for (int i = tid; i < W; i += nt) gcs[i] = 0;\n    if (tid != 0) return;"))
+_COOP_SRC = _COOP_SRC.replace(
+    "    const int nblocks = gridDim.x * gridDim.y, bid = blockIdx.y * gridDim.x + blockIdx.x;\n    if (tid == 0)",
+    "    if (tid == 0)")
+assert "grs[i] = 0" in _COOP_SRC and _COOP_SRC.count("const int nblocks") == 1
+_COOP_PIPELINE_KERNEL = cp.RawKernel(_COOP_SRC, "hsv_crosshair_pipeline_coop",
+                                     enable_cooperative_groups=True)
+
+
+def pitched_rgb(roi: cp.ndarray) -> tuple[cp.ndarray, int]:
+    """(src, pitch_px) for kernels that index pixels as (y * pitch + x) * 3. A row/col slice
+    of a contiguous RGB frame is read in place; any other layout (an RGBA[:, :, :3] view, a
+    channel flip) costs one ascontiguousarray copy."""
+    s0, s1, s2 = roi.strides
     if s1 == 3 and s2 == 1 and s0 > 0 and s0 % 3 == 0:
-        src = rgb_gpu
-        pitch = s0 // 3
-    else:
-        src = cp.ascontiguousarray(rgb_gpu)
-        pitch = w
-    if out is None:
-        out = cp.empty((h, w), dtype=cp.uint8)
+        return roi, s0 // 3
+    return cp.ascontiguousarray(roi), int(roi.shape[1])
 
-    _FUSED_MASK_SUPPRESS_KERNEL(
-        (1,), (_FUSED_BLOCK_THREADS,),
-        (src, out, np.int32(h), np.int32(w), np.int32(pitch),
-         np.int32(color_center), np.int32(color_range),
-         np.int32(s_min), np.int32(v_min),
-         np.int32(s_max), np.int32(v_max),
-         np.float32(ratio)),
-        shared_mem=shared_bytes,
-    )
-    return out.view(cp.bool_)
+
+def box_row(cx: float, cy: float, cls_id: int) -> np.ndarray:
+    """(1, 6) [x1, y1, x2, y2, conf, cls] detection row, a _HSV_BOX_SIZE box centred on (cx, cy)."""
+    half = _HSV_BOX_SIZE / 2
+    return np.array([[cx - half, cy - half, cx + half, cy + half, 1.0, float(cls_id)]], dtype=np.float32)
+
+
+class HostResult:
+    """A small float64 device result copied back into pinned memory. fetch() queues the copy
+    behind the kernels on `stream` and records an event; wait() blocks on that event alone.
+    A pageable .get() syncs the whole stream and stages the copy, ~25 us more per frame."""
+
+    def __init__(self, n: int):
+        self._mem = cp.cuda.alloc_pinned_memory(8 * n)
+        self.host = np.frombuffer(self._mem, dtype=np.float64, count=n)
+        self._done = cp.cuda.Event(block=False, disable_timing=True)
+
+    def fetch(self, dev: cp.ndarray, stream: cp.cuda.Stream) -> None:
+        cp.cuda.runtime.memcpyAsync(self.host.ctypes.data, dev.data.ptr, dev.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToHost, stream.ptr)
+        self._done.record(stream)
+
+    def wait(self) -> np.ndarray:
+        self._done.synchronize()
+        return self.host
+
 
 # croshair rgba(222, 40, 14) -> 8, 0.94, 0.87
 # names(1)    rgba(184, 75, 65) -> 5, 0.65, 0.72
@@ -493,7 +491,10 @@ class HSVCrosshairDetector:
         frame_hw: tuple[int, int],
         center_crop_hw: tuple[int, int] | None = None,
         kernel: str = "red_dot",
+        out: cp.ndarray | None = None,
     ):
+        """out: optional (3,) float64 device buffer for heuristic_spam's (wsum, wy, wx), so a
+        caller running several kernels can read every result back in one copy."""
         if voting_scheme not in self.VOTING_SCHEMES:
             raise ValueError(
                 f"Invalid voting_scheme: {voting_scheme!r}. Must be one of {list(self.VOTING_SCHEMES)}."
@@ -545,7 +546,7 @@ class HSVCrosshairDetector:
                 self._make_wc_buffers(self.roi_h, self.roi_w)
             )
         if voting_scheme == "heuristic_spam":
-            self._init_heuristic_spam_buffers()
+            self._init_heuristic_spam_buffers(out)
         if self.tracer_mode:
             # top row / left col stay False: zero padding of the 2x2 erosion
             self._erode_buf = cp.zeros((self.roi_h, self.roi_w), dtype=cp.bool_)
@@ -574,7 +575,7 @@ class HSVCrosshairDetector:
         """Output length of AvgPool2d(kernel_size=3, stride=2, padding=1)."""
         return (n + 2 * 1 - 3) // 2 + 1
 
-    def _init_heuristic_spam_buffers(self):
+    def _init_heuristic_spam_buffers(self, out):
         # density resolution after the two stride-2 avgpools (4x downsample).
         h1, w1 = self._avgpool_out(self.roi_h), self._avgpool_out(self.roi_w)
         self._hs_h1, self._hs_w1 = h1, w1
@@ -582,12 +583,8 @@ class HSVCrosshairDetector:
         # corner-aligned stride for mapping density-coords back to roi-pixel-coords.
         self._hs_stride_y = self.roi_h / self._hs_dh
         self._hs_stride_x = self.roi_w / self._hs_dw
-        # coarse weighted_center buffers at density resolution. only `weights` is used
-        # by the fused kernel; ys/xs/wm stay for _weighted_center_inner comparisons.
-        self._hs_ys, self._hs_xs, self._hs_weights, self._hs_wm = (
-            self._make_wc_buffers(self._hs_dh, self._hs_dw)
-        )
-        self._hs_weights = cp.ascontiguousarray(self._hs_weights)
+        # gaussian weights at density resolution, for the kernel's weighted centroid
+        self._hs_weights = cp.ascontiguousarray(self._make_wc_buffers(self._hs_dh, self._hs_dw)[2])
 
         tiles_y = (self._hs_dh + _HS_TD - 1) // _HS_TD
         tiles_x = (self._hs_dw + _HS_TD - 1) // _HS_TD
@@ -595,11 +592,20 @@ class HSVCrosshairDetector:
         self._hs_partials = cp.empty(tiles_x * tiles_y * 3, dtype=cp.float64)
         # zeroed once here; the kernel's last block resets it after each launch
         self._hs_ticket = cp.zeros(1, dtype=cp.uint32)
-        # only used by _fused_mask_suppress (debug / perf comparison), not the pipeline kernel
-        self._hs_mask_buf = cp.empty((self.roi_h, self.roi_w), dtype=cp.uint8)
         # (weighted mass, weighted sum of y, weighted sum of x) — the only thing that
         # crosses back to the host, in one 24-byte copy.
-        self._hs_out = cp.empty(3, dtype=cp.float64)
+        self._hs_out = cp.empty(3, dtype=cp.float64) if out is None else out
+        self._result = HostResult(3)
+        # cooperative kernel scratch: the ROI mask and its row/col counts (re-zeroed by the kernel)
+        self._g_mask = cp.empty(self.roi_h * self.roi_w, dtype=cp.uint8)
+        self._g_rs = cp.zeros(self.roi_h, dtype=cp.int32)
+        self._g_cs = cp.zeros(self.roi_w, dtype=cp.int32)
+        self._coop = True
+        try:  # also compiles it up front instead of on the first frame
+            self._launch_roi(cp.zeros((self.roi_h, self.roi_w, 3), dtype=cp.uint8))
+            cp.cuda.get_current_stream().synchronize()
+        except ValueError:  # grid too big to be co-resident on this GPU
+            self._coop = False
 
     # --- per-scheme processing (RGB ROI in, ROI-local (cy, cx) or None out) ----
 
@@ -631,42 +637,39 @@ class HSVCrosshairDetector:
         -> opening -> density downsample -> gaussian-weighted centroid. Density
         downsampling smooths small FPs into near-zero contribution. The kernel returns
         weighted sums; the centroid divide happens host-side on 3 scalars."""
-        self._launch_pipeline(roi)
-        wsum, wy, wx = self._hs_out.get()  # the single host sync of the whole path
+        self._launch_roi(roi)
+        self._result.fetch(self._hs_out, cp.cuda.get_current_stream())
+        return self._centroid(*self._result.wait())  # the single host sync of the whole path
+
+    def _centroid(self, wsum, wy, wx):
         if wsum <= 0.0:
             return None
         return (wy / wsum) * self._hs_stride_y, (wx / wsum) * self._hs_stride_x
 
-    def _launch_pipeline(self, roi: cp.ndarray) -> None:
-        """Queue the fused pipeline. Basic row/col slices of a larger frame are read in
-        place via their row pitch; any other layout (e.g. a negative-stride channel
-        flip) costs one ascontiguousarray copy."""
-        s0, s1, s2 = roi.strides
-        if s1 == 3 and s2 == 1 and s0 > 0 and s0 % 3 == 0:
-            src, pitch = roi, s0 // 3
+    def launch(self, rgb_frame_gpu: cp.ndarray) -> None:
+        """Queue the heuristic_spam pipeline on the current stream; the sums land in its out buffer."""
+        self._launch_roi(self._crop(rgb_frame_gpu))
+
+    def row_from_sums(self, wsum, wy, wx) -> np.ndarray:
+        """Detection row from the kernel's (wsum, wy, wx), empty if nothing red survived."""
+        return self._row(self._centroid(wsum, wy, wx))
+
+    def _launch_roi(self, roi: cp.ndarray) -> None:
+        src, pitch = pitched_rgb(roi)
+        dims = (np.int32(self.roi_h), np.int32(self.roi_w),
+                np.int32(self._hs_h1), np.int32(self._hs_w1),
+                np.int32(self._hs_dh), np.int32(self._hs_dw),
+                np.int32(pitch), *(np.int32(x) for x in self._hsv),
+                np.float32(_HS_RATIO_THRESHOLD))
+        if self._coop:
+            _COOP_PIPELINE_KERNEL(
+                self._hs_grid, (_HS_THREADS,),
+                (src, self._hs_weights, self._hs_partials, self._hs_ticket, self._hs_out,
+                 self._g_mask, self._g_rs, self._g_cs, *dims))
         else:
-            src = cp.ascontiguousarray(roi)
-            pitch = int(roi.shape[1])
-
-        _FUSED_PIPELINE_KERNEL(
-            self._hs_grid, (_HS_THREADS,),
-            (src, self._hs_weights, self._hs_partials, self._hs_ticket, self._hs_out,
-             np.int32(self.roi_h), np.int32(self.roi_w),
-             np.int32(self._hs_h1), np.int32(self._hs_w1),
-             np.int32(self._hs_dh), np.int32(self._hs_dw),
-             np.int32(pitch),
-             *(np.int32(x) for x in self._hsv),
-             np.float32(_HS_RATIO_THRESHOLD)),
-        )
-
-    def _fused_mask_suppress(self, roi: cp.ndarray) -> cp.ndarray:
-        """One-launch fused HSV red-mask + row-suppression into the pre-allocated
-        buffer. Device limits were asserted once at init, so skip per-call checks."""
-        c, r, s_min, v_min, s_max, v_max = self._hsv
-        return fused_red_mask_suppress(
-            roi, c, r, s_min=s_min, v_min=v_min, s_max=s_max, v_max=v_max,
-            ratio=_HS_RATIO_THRESHOLD, out=self._hs_mask_buf, validate_device=False,
-        )
+            _FUSED_PIPELINE_KERNEL(
+                self._hs_grid, (_HS_THREADS,),
+                (src, self._hs_weights, self._hs_partials, self._hs_ticket, self._hs_out, *dims))
 
     # --- voting ---------------------------------------------------------------
 
@@ -713,28 +716,26 @@ class HSVCrosshairDetector:
             return rgb_frame_gpu[self._y0:self._y0 + self.roi_h, self._x0:self._x0 + self.roi_w]
         return rgb_frame_gpu
 
-    # begin/finish split detect() so the launch can overlap other GPU work; only heuristic_spam is
-    # single-launch, the other schemes just run detect() in finish()
-    def begin(self, rgb_frame_gpu: cp.ndarray, ready: cp.cuda.Event) -> None:
+    # begin() queues the kernel on the caller's stream ahead of the detector; finish() copies the
+    # result back once the detector has synced, so it waits on nothing. Measured on the
+    # kwingrab path (RTX 2060 SUPER):
+    #   - on a side stream concurrent with the engine it saved nothing (the engine fills the GPU)
+    #     and stalled ~1% of engine passes by ~2.5 ms
+    #   - a D2H copy queued before the detector's sync cost ~220 us of frame time, after it ~nothing
+    # Only heuristic_spam is single-launch; the other schemes just run detect() in finish().
+    def begin(self, rgb_frame_gpu: cp.ndarray) -> None:
         if self.voting_scheme != "heuristic_spam":
             self._pending_frame = rgb_frame_gpu
             return
         self._pending_frame = None
-        if getattr(self, "_stream", None) is None:
-            self._stream = cp.cuda.Stream(non_blocking=True)
-        self._stream.wait_event(ready)
-        with self._stream:
-            self._launch_pipeline(self._crop(rgb_frame_gpu))
+        self.launch(rgb_frame_gpu)
 
     def finish(self) -> np.ndarray:
         if self._pending_frame is not None:
             frame, self._pending_frame = self._pending_frame, None
             return self.detect(frame)
-        with self._stream:
-            wsum, wy, wx = self._hs_out.get()
-        if wsum <= 0.0:
-            return np.empty((0, 6), dtype=np.float32)
-        return self._row(((wy / wsum) * self._hs_stride_y, (wx / wsum) * self._hs_stride_x))
+        self._result.fetch(self._hs_out, cp.cuda.get_current_stream())
+        return self.row_from_sums(*self._result.wait())
 
     def detect(self, rgb_frame_gpu: cp.ndarray) -> np.ndarray:
         """
@@ -751,10 +752,4 @@ class HSVCrosshairDetector:
             return np.empty((0, 6), dtype=np.float32)
 
         cy_local, cx_local = vote
-        cy = cy_local + self._y0
-        cx = cx_local + self._x0
-        half = _HSV_BOX_SIZE / 2
-        return np.array([[
-            cx - half, cy - half, cx + half, cy + half,
-            1.0, float(self.crosshair_cls_id)
-        ]], dtype=np.float32)
+        return box_row(cx_local + self._x0, cy_local + self._y0, self.crosshair_cls_id)

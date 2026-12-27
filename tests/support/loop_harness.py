@@ -5,7 +5,6 @@ main_serial() and main_async() use — so this exercises production code rather 
 copy of it. Only the capture and GPU stages are stubbed out.
 """
 
-import threading
 
 import numpy as np
 from ultralytics.utils.ops import xyxy2xywh
@@ -47,12 +46,6 @@ def bare_aimbot(cfg, *, tracker=None, mousemover=None, inputdetector=None, fps=1
         fps_tracker=bot.fps_tracker)
 
     bot._frame_count = 0
-    bot._route_lock = threading.Lock()
-    bot._stop = threading.Event()
-    bot._worker_error = None
-    bot._detect_ema = 0.0
-    bot._grab_ema = 0.0
-    bot._starve_ema = 0.0
     bot._lmb_was_down = False
     return bot
 

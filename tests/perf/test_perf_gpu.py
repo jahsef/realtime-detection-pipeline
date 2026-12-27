@@ -5,10 +5,7 @@ import pytest
 
 cp = pytest.importorskip("cupy")
 
-from src.aimbot.engine.hsv_crosshair import (  # noqa: E402
-    _HSV_COLOR_CENTER, _HSV_COLOR_RANGE, _HSV_S_MAX, _HSV_S_MIN, _HSV_V_MAX,
-    _HSV_V_MIN, _HS_RATIO_THRESHOLD, HSVCrosshairDetector, fused_red_mask_suppress,
-)
+from src.aimbot.engine.hsv_crosshair import HSVCrosshairDetector  # noqa: E402
 from src.aimbot.engine.model import Model  # noqa: E402
 from tests.perf.conftest import hot_trials  # noqa: E402
 
@@ -34,20 +31,9 @@ class TestHsv:
         """The whole heuristic_spam chain minus the single host sync."""
         roi = gpu_frame[hsv._y0:hsv._y0 + hsv.roi_h, hsv._x0:hsv._x0 + hsv.roi_w]
         perf.record("hsv.fused_pipeline (launch, no sync)",
-                    hot_trials(lambda: hsv._launch_pipeline(roi), iters=400,
+                    hot_trials(lambda: hsv._launch_roi(roi), iters=400,
                                warm=200, sync=cuda_sync),
                     group="hsv", note="one kernel, no D2H")
-
-    def test_mask_kernel_alone(self, perf, hsv, gpu_frame, cuda_sync):
-        roi = gpu_frame[hsv._y0:hsv._y0 + hsv.roi_h, hsv._x0:hsv._x0 + hsv.roi_w]
-        perf.record("hsv.fused_red_mask_suppress",
-                    hot_trials(lambda: fused_red_mask_suppress(
-                        roi, _HSV_COLOR_CENTER, _HSV_COLOR_RANGE, s_min=_HSV_S_MIN,
-                        v_min=_HSV_V_MIN, s_max=_HSV_S_MAX, v_max=_HSV_V_MAX,
-                        ratio=_HS_RATIO_THRESHOLD, out=hsv._hs_mask_buf,
-                        validate_device=False),
-                        iters=400, warm=200, sync=cuda_sync),
-                    group="hsv", note="mask + row-suppress only")
 
     def test_single_device_sync_cost(self, perf, cuda_sync):
         """Reference point: what one host<-device sync costs. The old HSV vote paid

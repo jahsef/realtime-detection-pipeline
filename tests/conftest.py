@@ -64,12 +64,9 @@ def gpu_available() -> bool:
 
 
 def engine_paths() -> list:
-    """Model files config/cfg.json points at. sr is optional: empty means disabled."""
+    """Model files config/cfg.json points at."""
     m = engine_cfg()["model"]
-    paths = [REPO_ROOT / m["base_dir"] / m["base_filename"]]
-    if m["sr_model"]:
-        paths.append(REPO_ROOT / m["sr_model"])
-    return paths
+    return [REPO_ROOT / m["base_dir"] / m["base_filename"]]
 
 
 def engines_available() -> bool:

@@ -28,20 +28,12 @@ def ts(cfg):
 # --- RingBuffer2D -------------------------------------------------------------
 
 class TestRingBuffer2D:
-    def test_ordered_is_most_recent_first(self):
-        buf = RingBuffer2D(4)
-        for i, (x, y) in enumerate([(1, 10), (2, 20), (3, 30)]):
-            buf.push(x, y)
-        got = buf.ordered()
-        assert got.shape == (4, 2)
-        np.testing.assert_array_equal(got[:3], [[3, 30], [2, 20], [1, 10]])
-        np.testing.assert_array_equal(got[3], [0, 0])  # unwritten slot
-
     def test_wraps_and_overwrites_oldest(self):
         buf = RingBuffer2D(3)
         for i in range(5):
             buf.push(i, -i)
-        np.testing.assert_array_equal(buf.ordered(), [[4, -4], [3, -3], [2, -2]])
+        assert buf.idx == 2
+        np.testing.assert_array_equal(buf.buf, [[3, -3], [4, -4], [2, -2]])
 
     def test_newest(self):
         buf = RingBuffer2D(3)
@@ -180,6 +172,11 @@ class TestSelection:
             enemy(300, 300, 340, 340, 9, cls=2),  # crosshair class
         ])
         assert ts._get_crosshair(dets) == (320, 320)
+
+    def test_crosshair_is_not_floored(self, ts):
+        """Same centre convention as the enemy aim point; flooring biased aim by up to 1 px."""
+        dets = tracked_rows([enemy(0, 0, 40, 80, 1), enemy(300, 300, 341, 341, 9, cls=2)])
+        assert ts._get_crosshair(dets) == (320.5, 320.5)
 
     def test_crosshair_falls_back_to_window_center(self, ts):
         dets = tracked_rows([enemy(0, 0, 40, 80, 1)])
@@ -362,25 +359,16 @@ class TestZoomAndRouting:
         ts.reset_zoom()
         assert ts.zoom == ts.base_zoom and ts.zoom_progress == 0.0
 
-    def test_prev_detection_refreshes_on_enemy(self, ts):
-        ts.update_prev_detection(tracked_rows([enemy(0, 0, 40, 80, 1)]))
-        assert ts._prev_detection_lifetime == 0
-        assert ts._prev_detection[4] == 1
+    def test_target_memory_learns_while_not_aiming(self, cfg):
+        """The LRU must see targets on frames where get_deltas never runs, or "stick to
+        the oldest target" degrades to "stick to the one last aimed at"."""
+        cfg["targeting_settings"]["prioritize_oldest"] = True
+        t = TargetSelector(cfg=cfg, detection_window_dim=(640, 640),
+                           screen_hw=(1440, 2560), fps_tracker=FakeFPS())
+        t.refresh_target_memory(tracked_rows([enemy(0, 0, 40, 80, 1)]))
+        t.refresh_target_memory(tracked_rows([]))
+        assert list(t.target_lru) == [1]
 
-    def test_prev_detection_retained_and_aged_on_empty_frame(self, ts):
-        ts.update_prev_detection(tracked_rows([enemy(0, 0, 40, 80, 1)]))
-        ts.update_prev_detection(tracked_rows([]))
-        ts.update_prev_detection(tracked_rows([]))
-        assert ts._prev_detection[4] == 1, "stale lock must survive for the hysteresis path"
-        assert ts._prev_detection_lifetime == 2
-
-    def test_prev_detection_ages_on_crosshair_only_frame(self, ts):
-        ts.update_prev_detection(tracked_rows([enemy(0, 0, 40, 80, 1)]))
-        ts.update_prev_detection(tracked_rows([enemy(300, 300, 340, 340, 9, cls=2)]))
-        assert ts._prev_detection_lifetime == 1
-
-    def test_prev_detection_swaps_to_new_top_priority(self, ts):
-        ts.update_prev_detection(tracked_rows([enemy(0, 0, 40, 80, 1)]))
-        ts.update_prev_detection(tracked_rows([enemy(310, 310, 330, 330, 2)]))
-        assert ts._prev_detection[4] == 2
-        assert ts._prev_detection_lifetime == 0
+    def test_target_memory_unused_without_prioritize_oldest(self, ts):
+        ts.refresh_target_memory(tracked_rows([enemy(0, 0, 40, 80, 1)]))
+        assert not ts.target_lru

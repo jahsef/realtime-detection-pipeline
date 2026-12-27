@@ -153,13 +153,6 @@ class TestStateHygiene:
         harness.step([enemy_det(CENTER, CENTER)], ads=False)
         assert harness.target_selector.zoom == 1.0
 
-    def test_prev_detection_survives_a_dropped_frame(self, harness):
-        settle(harness, enemy_det(CENTER + 60, CENTER))
-        assert harness.target_selector._prev_detection is not None
-        harness.step([])
-        assert harness.target_selector._prev_detection is not None
-        assert harness.target_selector._prev_detection_lifetime >= 1
-
 
 class TestRecoilPull:
     """on_click_pull_down_px fires on the LMB rising edge."""
