@@ -212,8 +212,7 @@ class TestWiring:
         mover = bootstrap.create_mousemover(cfg)
         assert type(mover) is MouseMover
 
-    def test_config_on_gives_a_started_thread(self, cfg, monkeypatch):
-        monkeypatch.setattr(mousemover.win32api, "mouse_event", lambda *a: None)
+    def test_config_on_gives_a_started_thread(self, cfg):
         cfg["input_settings"]["separate_mouse_thread"] = True
         mover = bootstrap.create_mousemover(cfg)
         try:
@@ -227,9 +226,8 @@ class TestWiring:
         finally:
             mover.stop()
 
-    def test_both_movers_scale_identically(self, cfg, monkeypatch):
+    def test_both_movers_scale_identically(self, cfg):
         """The threaded one must only change WHEN movement goes out, not how much."""
-        monkeypatch.setattr(mousemover.win32api, "mouse_event", lambda *a: None)
         direct = bootstrap.create_mousemover(cfg)
         cfg["input_settings"]["separate_mouse_thread"] = True
         threaded = bootstrap.create_mousemover(cfg)

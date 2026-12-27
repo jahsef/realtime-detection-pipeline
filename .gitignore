@@ -21,5 +21,7 @@ __pycache__/
 
 dampening_factors.csv
 
-# test console output (transient; tests/results/*.md and *.json are the committed record)
+# test output. perf runs rewrite latest.* every time; baseline.json is the committed record
 tests/results/console.txt
+tests/results/latest.md
+tests/results/latest.json

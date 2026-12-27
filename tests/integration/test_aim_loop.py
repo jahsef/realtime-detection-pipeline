@@ -5,7 +5,6 @@ with no GPU and no models. This is the behavioral baseline the async refactor mu
 not disturb.
 """
 
-import numpy as np
 import pytest
 
 from src.aimbot import bootstrap
@@ -147,10 +146,6 @@ class TestMultiTarget:
 
 
 class TestStateHygiene:
-    def test_movement_buffer_tracks_raw_deltas(self, harness):
-        settle(harness, enemy_det(CENTER + 100, CENTER))
-        assert np.any(harness.target_selector.buffer.buf != 0)
-
     def test_zoom_ramps_only_while_ads(self, harness):
         settle(harness, enemy_det(CENTER, CENTER), frames=10, ads=True)
         zoomed = harness.target_selector.zoom

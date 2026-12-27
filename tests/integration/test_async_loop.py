@@ -11,10 +11,7 @@ import numpy as np
 import pytest
 
 from src.aimbot.aimbot import Aimbot, _Slot
-from src.aimbot import bootstrap
-from src.aimbot.data_parsing import targetselector
-from tests.support.fakes import FakeFPS, RecordingMouse
-from tests.support.loop_harness import FakeInput
+from tests.support.loop_harness import bare_aimbot
 
 CENTER = 320
 
@@ -64,27 +61,7 @@ class FakePipeline:
 
 
 def build_bot(cfg, *, camera, pipeline):
-    bot = object.__new__(Aimbot)
-    bot.cfg = cfg
-    bot.camera = camera
-    bot.pipeline = pipeline
-    bot.tracker = bootstrap.create_tracker(cfg, ".engine")
-    bot.fps_tracker = FakeFPS(144.0)
-    bot.mousemover = RecordingMouse()
-    bot.inputdetector = FakeInput()
-    bot.gui_manager = None
-    bot.target_selector = targetselector.TargetSelector(
-        cfg=cfg, detection_window_dim=(640, 640), screen_hw=(1440, 2560),
-        fps_tracker=bot.fps_tracker)
-    bot._frame_count = 0
-    bot._route_lock = threading.Lock()
-    bot._stop = threading.Event()
-    bot._worker_error = None
-    bot._detect_ema = 0.0
-    bot._grab_ema = 0.0
-    bot._starve_ema = 0.0
-    bot._lmb_was_down = False
-    return bot
+    return bare_aimbot(cfg, camera=camera, pipeline=pipeline)
 
 
 class RunningPipeline:

@@ -59,5 +59,5 @@ def gpu_frame():
 def pipeline():
     """Real DetectionPipeline against the local engines. Skipped if they're absent."""
     from src.aimbot.engine.detection_pipeline import DetectionPipeline
-    from tests.support.cfg import default_cfg
-    return DetectionPipeline(default_cfg())
+    from tests.support.cfg import engine_cfg
+    return DetectionPipeline(engine_cfg())

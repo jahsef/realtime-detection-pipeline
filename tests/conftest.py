@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from tests.support.bench import summarize
-from tests.support.cfg import default_cfg
+from tests.support.cfg import default_cfg, engine_cfg
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -63,23 +63,37 @@ def gpu_available() -> bool:
     return _gpu_cache["ok"]
 
 
-def engine_paths() -> dict:
-    cfg = default_cfg()["model"]
-    return {
-        "base": REPO_ROOT / cfg["base_dir"] / cfg["base_filename"],
-        "sr": REPO_ROOT / cfg["sr_model"],
-    }
+def engine_paths() -> list:
+    """Model files config/cfg.json points at. sr is optional: empty means disabled."""
+    m = engine_cfg()["model"]
+    paths = [REPO_ROOT / m["base_dir"] / m["base_filename"]]
+    if m["sr_model"]:
+        paths.append(REPO_ROOT / m["sr_model"])
+    return paths
 
 
 def engines_available() -> bool:
-    return all(p.exists() for p in engine_paths().values())
+    return all(p.exists() for p in engine_paths())
 
 
 def pytest_runtest_setup(item):
     if item.get_closest_marker("gpu") and not gpu_available():
         pytest.skip("no CUDA device / cupy unavailable")
     if item.get_closest_marker("engine") and not engines_available():
-        pytest.skip("model files missing under data/models (gitignored)")
+        pytest.skip("model files named in config/cfg.json are missing (gitignored)")
+
+
+# --- never move the real cursor -------------------------------------------------
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_real_mouse():
+    """Every mouse_event in the suite goes nowhere. On Windows the real call moves the
+    cursor; on Linux it does too, through a uinput device, once the user is in the
+    input group. Tests that want to see emissions monkeypatch over this per test."""
+    from src.aimbot.input._backend import win32api
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(win32api, "mouse_event", lambda *a, **k: None)
+        yield
 
 
 # --- fixtures -----------------------------------------------------------------

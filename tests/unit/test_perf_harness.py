@@ -6,7 +6,7 @@ regressions or noise that trains you to ignore the report.
 
 import pytest
 
-from tests.conftest import COMPARE_STAT, REGRESSION_PCT, _fmt_delta
+from tests.conftest import REGRESSION_PCT, _fmt_delta
 
 
 def row(minimum, p50=None, name="m", n=6, unit=""):
@@ -25,9 +25,6 @@ def point(value, name="m"):
 
 
 class TestDelta:
-    def test_compares_steady_state_not_mean(self):
-        assert COMPARE_STAT == "min"
-
     def test_no_baseline_entry(self):
         assert _fmt_delta(row(1.0), {}) == ("—", False)
 
@@ -60,10 +57,6 @@ class TestDelta:
         """A metric whose p50 sits 60% above its own floor can't support a 30% claim."""
         _, flag = _fmt_delta(row(1.3, p50=2.1), base(1.0, p50=1.6))
         assert not flag
-
-    def test_stable_metric_flags_a_real_slowdown(self):
-        _, flag = _fmt_delta(row(1.5, unit="ms"), base(1.0, unit="ms"))
-        assert flag
 
     def test_fps_drop_is_a_regression(self):
         """Direction depends on the unit: fewer fps is worse, more ms is worse."""

@@ -6,6 +6,10 @@ separately asserts the live cfg still has every key the code reads.
 """
 
 import copy
+import json
+from pathlib import Path
+
+LIVE_CFG = Path(__file__).resolve().parents[2] / "config" / "cfg.json"
 
 _CFG = {
     "logging": {"logging_level": "INFO", "print_fps": False},
@@ -20,10 +24,10 @@ _CFG = {
     "other": {"inactive_throttle_ms": 10, "async_pipeline": False},
     "display_settings": {"monitor_idx": 0},
     "model": {
-        "base_dir": "data/models/pf_1550img_11s/weights",
-        "base_filename": "640x640_stripped.engine",
+        "base_dir": "data/models/",
+        "base_filename": "base_models/26s_sslr9_640x640_stripped.engine",
         "scan_sr_bundle": "",
-        "sr_model": "data/models/sr/sr_model_b1_engine.pt",
+        "sr_model": "",
         "sr_hysteresis_frames": 2,
         "pt_hw_capture": [320, 320],
         "conf_threshold": 0.25,
@@ -70,6 +74,16 @@ _CFG = {
 def default_cfg() -> dict:
     """Fresh deep copy so a test mutating its cfg can't leak into another."""
     return copy.deepcopy(_CFG)
+
+
+def engine_cfg() -> dict:
+    """default_cfg with the model files taken from config/cfg.json. Engines are built per
+    GPU and TensorRT version, so only the live config knows which one this machine has."""
+    cfg = default_cfg()
+    live = json.loads(LIVE_CFG.read_text())["model"]
+    for k in ("base_dir", "base_filename", "sr_model"):
+        cfg["model"][k] = live[k]
+    return cfg
 
 
 def key_paths(d: dict, prefix: str = "") -> set[str]:

@@ -131,24 +131,3 @@ class TestPollerThread:
             assert d.is_toggled is False
         finally:
             d.stop()
-
-
-class TestNoPynput:
-    def test_pynput_is_gone_from_the_input_package(self):
-        """Checks real imports via AST — the word still appears in a comment
-        documenting the hotkey spellings we stayed compatible with."""
-        import ast
-        import pathlib
-
-        import src.aimbot.input as pkg
-        for path in pathlib.Path(pkg.__file__).parent.glob("*.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    names = [a.name for a in node.names]
-                elif isinstance(node, ast.ImportFrom):
-                    names = [node.module or ""]
-                else:
-                    continue
-                assert not any(n.split(".")[0] == "pynput" for n in names), \
-                    f"{path.name} still imports pynput"

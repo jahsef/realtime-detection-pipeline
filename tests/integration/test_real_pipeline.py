@@ -2,14 +2,13 @@
 
 Everything else stubs the camera and the pipeline, which is why a 3x async throughput
 regression could sit in the suite unnoticed. These actually start the thing up, run it
-for a second or two, and check it does work at a sane rate. Mouse output is stubbed —
-nothing here moves the cursor.
+for a second or two, and check it does work at a sane rate. Mouse output is stubbed
+suite-wide (tests/conftest.py), so nothing here moves the cursor.
 """
 
 import threading
 import time
 
-import numpy as np
 import pytest
 
 from src.aimbot.aimbot import Aimbot, _Slot
@@ -34,15 +33,11 @@ class ForcedInput:
 
 @pytest.fixture(scope="module")
 def bot(repo_root):
-    from src.aimbot.input import mousemover
-    real_move = mousemover.win32api.mouse_event
-    mousemover.win32api.mouse_event = lambda *a: None
     b = Aimbot(str(repo_root / "config" / "cfg.json"))
     b.cfg["logging"]["print_fps"] = False
     b.inputdetector = ForcedInput()
     yield b
     b.cleanup()
-    mousemover.win32api.mouse_event = real_move
 
 
 @pytest.fixture(scope="module", autouse=True)

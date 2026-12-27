@@ -15,17 +15,11 @@ moved. `view` accumulates every mouse delta actually issued; observed position i
 world - view. Aiming right moves the view right, which slides targets left on screen.
 """
 
-import threading
-
 import numpy as np
 from ultralytics.utils.ops import xyxy2xywh
 
 from src.aimbot import bootstrap
-from src.aimbot.aimbot import Aimbot
-from src.aimbot.data_parsing import targetselector
-from src.aimbot.engine.tracker_adapter import crosshair_rows_to_tracked
-from tests.support.fakes import FakeFPS
-from tests.support.loop_harness import FakeInput
+from tests.support.loop_harness import FakeInput, bare_aimbot
 
 CAPTURE = 640
 CENTER = CAPTURE // 2
@@ -129,25 +123,11 @@ class Trace:
 def run_scenario(cfg, pipeline, frames=30, ads=True, active=True, primary=0):
     """Drive the real Aimbot stages over `frames`, closing the loop through `view`.
     Returns a Trace."""
-    fps = FakeFPS(144.0)
-    ts = targetselector.TargetSelector(cfg=cfg, detection_window_dim=(CAPTURE, CAPTURE),
-                                       screen_hw=(1440, 2560), fps_tracker=fps)
-    bot = object.__new__(Aimbot)
-    bot.cfg = cfg
-    bot.target_selector = ts
-    bot.mousemover = bootstrap.create_mousemover(cfg)
-    bot.tracker = bootstrap.create_tracker(cfg, ".engine")
-    bot.fps_tracker = fps
-    bot.inputdetector = FakeInput(rmb=ads)
-    bot.gui_manager = None
-    bot._frame_count = 0
-    bot._route_lock = threading.Lock()
-    bot._stop = threading.Event()
-    bot._worker_error = None
-    bot._detect_ema = 0.0
-    bot._grab_ema = 0.0
-    bot._starve_ema = 0.0
-    bot._lmb_was_down = False
+    # the real mover, for its scaling curve: the scaled delta is what moves the view.
+    # its mouse_event output is stubbed suite-wide in tests/conftest.py.
+    bot = bare_aimbot(cfg, mousemover=bootstrap.create_mousemover(cfg),
+                      inputdetector=FakeInput(rmb=ads), hw_capture=(CAPTURE, CAPTURE))
+    ts = bot.target_selector
 
     view = np.zeros(2, dtype=np.float64)
     trace = Trace()

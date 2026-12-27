@@ -77,9 +77,7 @@ class TestPlumbing:
         record(perf, "crosshair_rows_to_tracked",
                lambda: crosshair_rows_to_tracked(rows), iters=2000, warm=500)
 
-    def test_mousemover_move(self, perf, cfg, monkeypatch):
-        from src.aimbot.input import mousemover
-        monkeypatch.setattr(mousemover.win32api, "mouse_event", lambda *a: None)
+    def test_mousemover_move(self, perf, cfg):
         mm = bootstrap.create_mousemover(cfg)
         record(perf, "mousemover.move_mouse_humanized (win32 stubbed)",
                lambda: mm.move_mouse_humanized(12.0, -7.0), iters=2000, warm=500)
