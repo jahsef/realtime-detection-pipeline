@@ -1,7 +1,7 @@
 """Closed-loop sim of the lead/drop aim loop. Sweeps the params in CONFIG and reports each
 one's aggregate score per scenario.
 
-    python -m src.tests.sim_lead_stability
+    python -m scripts.sim_lead_stability
 
 Error is always HIT error: px from the crosshair to where the target will be when a bullet
 fired now lands. Sitting on the target is not the goal and is not measured.
@@ -172,7 +172,7 @@ class FakeFPS:
 
 
 def wma_weights(n):
-    """[n, n-1, ..., 1] normalised — how TargetSelector.__init__ builds self.weights."""
+    """[n, n-1, ..., 1] normalised — how TargetSelector.__init__ builds _wma_w (stored reversed there)."""
     w = np.arange(n, 0, -1, dtype=np.float64)
     return w / w.sum()
 
@@ -192,8 +192,7 @@ def build_selector(cfg, tune):
         wmaw = min(int(tune.get("WMA_WINDOW", ts.WMA_WINDOW)), ring)
         ts.MOVEMENT_BUFFER_LENGTH, ts.WMA_WINDOW = ring, wmaw
         ts.buffer = RingBuffer2D(ring)
-        ts.weights = np.zeros(ring)
-        ts.weights[:wmaw] = wma_weights(wmaw)
+        ts._wma_w = wma_weights(wmaw)[::-1].copy()  # applied to the newest wmaw rows, oldest first
     if "rsi_dampener_k" in tune:
         ts.rsi_dampener = RSIDampener(periods=tuple(ts_periods(ts)),
                                       k=tune["rsi_dampener_k"])
@@ -466,7 +465,7 @@ class Batch:
 
     def _lead(self, tof, udx, udy, frame):
         xp = self.xp
-        # ordered() is newest-first: slot (idx-1-i) holds the i-th newest sample
+        # newest-first: slot (idx-1-i) holds the i-th newest sample
         order = (self.idx - 1 - xp.arange(self.N)) % self.N
         vx = (self.buf[:, order, 0] * self.W).sum(axis=1)
         vy = (self.buf[:, order, 1] * self.W).sum(axis=1)

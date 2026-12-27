@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FRAME_HW = (640, 640)
 CLS_ID = 2
 
-_spec = importlib.util.spec_from_file_location("scope_cross", ROOT / "src" / "tests" / "scope_cross.py")
+_spec = importlib.util.spec_from_file_location("eval_scope", ROOT / "scripts" / "eval_scope.py")
 proto = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(proto)
 

@@ -81,15 +81,16 @@ def cupy_red_mask(rgb_gpu: cp.ndarray, color_center: int, color_range: int,
     
     return mask_u8.view(cp.bool_)[0, ...] if is_chw else mask_u8.view(cp.bool_)
 
-# Hardcoded HSV thresholds tuned empirically for this game's red crosshair
-# via src/hsv_testing/fart.py visual sweep.
-_HSV_COLOR_CENTER = 0
-_HSV_COLOR_RANGE = 10
-_HSV_S_MIN = 160
-_HSV_S_MAX = 255
-_HSV_V_MIN = 140
-_HSV_V_MAX = 255
-# tracer kernel thresholds, from src/tests/optimize_tracer_hsv.py on data/*tracer_hsv.txt
+# red_dot crosshair thresholds, from scripts/optimize_hsv.py (--beta 0.5 --margin 0.1) on
+# data/crosshair_hsv.txt vs the tracer / non-tracer / non-crosshair samples; see docs/crosshair_hsv.md
+# for the settings, scores and the previous hand-tuned values
+_HSV_COLOR_CENTER = 172
+_HSV_COLOR_RANGE = 20
+_HSV_S_MIN = 150
+_HSV_S_MAX = 225
+_HSV_V_MIN = 160
+_HSV_V_MAX = 224
+# tracer kernel thresholds, from scripts/optimize_hsv.py on data/*tracer_hsv.txt
 _TRACER_HSV_COLOR_CENTER = 159
 _TRACER_HSV_COLOR_RANGE = 42
 _TRACER_HSV_S_MIN = 10
@@ -98,10 +99,6 @@ _TRACER_HSV_V_MIN = 173
 _TRACER_HSV_V_MAX = 255
 _HSV_BOX_SIZE = 64  # synthetic detection box side, in base-region pixels
 # 64x64 gives better iou for jittering crosshair detections so better tracker stickiness.
-
-# Sigma chosen so corner weight ≈ 0.25 * center weight:
-# exp(-d²/(2σ²)) = 0.25 at d = roi_half → σ = roi_half / sqrt(2*ln(4)) ≈ roi_half / 1.665
-_GAUSS_EDGE_FACTOR = 1.665  # sqrt(2 * ln(4))
 
 # heuristic_spam args.
 # row-suppression: kill mask pixels where row_sum[y] > _HS_RATIO_THRESHOLD * col_sum[x],
@@ -123,7 +120,7 @@ def red_mask_suppress(rgb_gpu: cp.ndarray, color_center: int, color_range: int,
 
 
 # Whole heuristic_spam path in ONE multi-block launch: HSV mask -> row-suppress -> opening
-# (erode 2x2 + dilate 3x3) -> 2x stride-2 avgpool -> gaussian-weighted centroid.
+# (erode 2x2 + dilate 3x3) -> 2x stride-2 avgpool -> density centroid.
 # Only (wsum, wy, wx) crosses back to the host, so the path costs one 24-byte D2H.
 #
 # Each block owns an HS_TD x HS_TD patch of the density grid and works backwards through the
@@ -177,7 +174,6 @@ __device__ __forceinline__ unsigned char hsv_mask(const unsigned char* rgb, int 
 
 extern "C" __global__
 void hsv_crosshair_pipeline(const unsigned char* __restrict__ rgb,
-                            const float* __restrict__ weights,
                             double* __restrict__ partials,
                             unsigned int* __restrict__ ticket,
                             double* __restrict__ out,
@@ -277,7 +273,7 @@ void hsv_crosshair_pipeline(const unsigned char* __restrict__ rgb,
     }
     __syncthreads();
 
-    // avgpool again -> d2, weighted by the gaussian, summed into this block's partials
+    // avgpool again -> d2, its mass and first moments summed into this block's partials
     double a0 = 0.0, a1 = 0.0, a2 = 0.0;
     for (int i = tid; i < TD * TD; i += nt) {
         int ty = i / TD, tx = i - ty * TD, y = Y0 + ty, x = X0 + tx;
@@ -292,7 +288,7 @@ void hsv_crosshair_pipeline(const unsigned char* __restrict__ rgb,
                 acc += d1[(yy - r1y0) * R1 + (xx - r1x0)];
             }
         }
-        double v = (double)weights[y * W2 + x] * (double)(acc / 9.0f);
+        double v = (double)(acc / 9.0f);
         a0 += v;
         a1 += v * (double)y;
         a2 += v * (double)x;
@@ -340,7 +336,6 @@ namespace cg = cooperative_groups;
 """ + _COOP_SRC[:_COOP_SRC.index('extern "C"')] + r"""
 extern "C" __global__
 void hsv_crosshair_pipeline_coop(const unsigned char* __restrict__ rgb,
-                            const float* __restrict__ weights,
                             double* __restrict__ partials,
                             unsigned int* __restrict__ ticket,
                             double* __restrict__ out,
@@ -445,9 +440,11 @@ class HostResult:
         return self.host
 
 
-# croshair rgba(222, 40, 14) -> 8, 0.94, 0.87
-# names(1)    rgba(184, 75, 65) -> 5, 0.65, 0.72
-# names(2)    rgba(208, 84, 73) -> 5, 0.65, 0.82
+# kernel HSV (hue truncates where OpenCV rounds, so it can read 1 lower than pixel_hsv.py):
+# crosshair    rgb(204, 58, 58)  -> (0, 183, 204), typical of data/crosshair_hsv.txt
+#              (an older note had rgb(222, 40, 14) -> (4, 239, 222), outside the fitted box)
+# names(1)     rgb(184, 75, 65)  -> (2, 165, 184), passes the color gate
+# names(2)     rgb(208, 84, 73)  -> (2, 166, 208), passes the color gate
 class HSVCrosshairDetector:
     """
     Red-crosshair detector backed by the fused HSV kernel + a configurable
@@ -462,26 +459,18 @@ class HSVCrosshairDetector:
     Voting schemes:
       "simple":          plain mean of mask-true coords. cheapest, can drift if
                          a few stray red pixels exist outside the actual crosshair.
-      "weighted_center": Gaussian-center-weighted mean. center pixels pull harder
-                         than edge pixels (corner weight ≈ 0.25 * center). cheap,
-                         robust to peripheral red, slight bias toward ROI center.
       "connected":       largest connected red component centroid. most robust
                          (e.g. survives red enemy uniforms leaking into ROI), but
                          pays for cupyx.scipy.ndimage.label which is the slowest path.
       "heuristic_spam":  mask + row-suppression + morphological opening + density
-                         downsample (2x stride-2 avgpools) + weighted_center on the
-                         density output (coarse), all in ONE kernel launch ending in a
-                         single 24-byte D2H — see _FUSED_PIPELINE_KERNEL. small FPs
-                         (nametags, tracers, random red gear) get smoothed into
-                         near-zero density by downsampling, while the reticle's
-                         concentrated mass dominates. bench_fine_vs_coarse_fp.py shows
-                         ~40% lower centroid error vs running weighted_center directly
-                         on the opened mask in FP-heavy scenes. uses its own buffers at
-                         density resolution — distinct from "weighted_center" scheme's
-                         full-resolution buffers.
+                         downsample (2x stride-2 avgpools) + centroid of the density
+                         map, all in ONE kernel launch ending in a single 24-byte D2H —
+                         see _FUSED_PIPELINE_KERNEL. small FPs (nametags, tracers,
+                         random red gear) get smoothed into near-zero density by
+                         downsampling, while the reticle's concentrated mass dominates.
     """
 
-    VOTING_SCHEMES = ("simple", "weighted_center", "connected", "heuristic_spam")
+    VOTING_SCHEMES = ("simple", "connected", "heuristic_spam")
     KERNELS = ("red_dot", "tracer")
 
     def __init__(
@@ -533,18 +522,11 @@ class HSVCrosshairDetector:
         # schemes wrap cupy_red_mask + their vote.
         process_fn_map = {
             "simple": self._process_simple,
-            "weighted_center": self._process_weighted_center,
             "connected": self._process_connected,
             "heuristic_spam": self._process_heuristic_spam,
         }
         self._process = process_fn_map[voting_scheme]
 
-        # Scheme-specific buffer init. heuristic_spam runs weighted_center at the
-        # density-output resolution (coarse), so it owns its own buffers separately.
-        if voting_scheme == "weighted_center":
-            self._w_ys, self._w_xs, self._w_weights, self._w_wm = (
-                self._make_wc_buffers(self.roi_h, self.roi_w)
-            )
         if voting_scheme == "heuristic_spam":
             self._init_heuristic_spam_buffers(out)
         if self.tracer_mode:
@@ -552,23 +534,6 @@ class HSVCrosshairDetector:
             self._erode_buf = cp.zeros((self.roi_h, self.roi_w), dtype=cp.bool_)
 
     # --- buffer init ----------------------------------------------------------
-
-    def _make_wc_buffers(self, h: int, w: int):
-        """Build Gaussian weighted-center buffers at (h, w). Returns
-        (ys, xs, weights, wm). Used by both 'weighted_center' (full-res) and
-        'heuristic_spam' (density-res) schemes."""
-        ys = cp.arange(h, dtype=cp.float32).reshape(h, 1)
-        xs = cp.arange(w, dtype=cp.float32).reshape(1, w)
-        cy = (h - 1) * 0.5
-        cx = (w - 1) * 0.5
-        sigma_y = (h * 0.5) / _GAUSS_EDGE_FACTOR
-        sigma_x = (w * 0.5) / _GAUSS_EDGE_FACTOR
-        weights = cp.exp(
-            -(((ys - cy) ** 2) / (2.0 * sigma_y * sigma_y)
-              + ((xs - cx) ** 2) / (2.0 * sigma_x * sigma_x))
-        ).astype(cp.float32)
-        wm = cp.empty((h, w), dtype=cp.float32)  # scratch for weights*mask
-        return ys, xs, weights, wm
 
     @staticmethod
     def _avgpool_out(n: int) -> int:
@@ -583,8 +548,6 @@ class HSVCrosshairDetector:
         # corner-aligned stride for mapping density-coords back to roi-pixel-coords.
         self._hs_stride_y = self.roi_h / self._hs_dh
         self._hs_stride_x = self.roi_w / self._hs_dw
-        # gaussian weights at density resolution, for the kernel's weighted centroid
-        self._hs_weights = cp.ascontiguousarray(self._make_wc_buffers(self._hs_dh, self._hs_dw)[2])
 
         tiles_y = (self._hs_dh + _HS_TD - 1) // _HS_TD
         tiles_x = (self._hs_dw + _HS_TD - 1) // _HS_TD
@@ -592,7 +555,7 @@ class HSVCrosshairDetector:
         self._hs_partials = cp.empty(tiles_x * tiles_y * 3, dtype=cp.float64)
         # zeroed once here; the kernel's last block resets it after each launch
         self._hs_ticket = cp.zeros(1, dtype=cp.uint32)
-        # (weighted mass, weighted sum of y, weighted sum of x) — the only thing that
+        # (density mass, sum of y, sum of x) — the only thing that
         # crosses back to the host, in one 24-byte copy.
         self._hs_out = cp.empty(3, dtype=cp.float64) if out is None else out
         self._result = HostResult(3)
@@ -626,17 +589,14 @@ class HSVCrosshairDetector:
     def _process_simple(self, roi: cp.ndarray):
         return self._vote_simple(self._red_mask(roi))
 
-    def _process_weighted_center(self, roi: cp.ndarray):
-        return self._vote_weighted_center(self._red_mask(roi))
-
     def _process_connected(self, roi: cp.ndarray):
         return self._vote_connected(self._red_mask(roi))
 
     def _process_heuristic_spam(self, roi: cp.ndarray):
         """Whole chain in one launch (see _FUSED_PIPELINE_KERNEL): mask + row-suppress
-        -> opening -> density downsample -> gaussian-weighted centroid. Density
-        downsampling smooths small FPs into near-zero contribution. The kernel returns
-        weighted sums; the centroid divide happens host-side on 3 scalars."""
+        -> opening -> density downsample -> centroid. Density downsampling smooths
+        small FPs into near-zero contribution. The kernel returns the mass and first
+        moments; the centroid divide happens host-side on 3 scalars."""
         self._launch_roi(roi)
         self._result.fetch(self._hs_out, cp.cuda.get_current_stream())
         return self._centroid(*self._result.wait())  # the single host sync of the whole path
@@ -664,12 +624,12 @@ class HSVCrosshairDetector:
         if self._coop:
             _COOP_PIPELINE_KERNEL(
                 self._hs_grid, (_HS_THREADS,),
-                (src, self._hs_weights, self._hs_partials, self._hs_ticket, self._hs_out,
+                (src, self._hs_partials, self._hs_ticket, self._hs_out,
                  self._g_mask, self._g_rs, self._g_cs, *dims))
         else:
             _FUSED_PIPELINE_KERNEL(
                 self._hs_grid, (_HS_THREADS,),
-                (src, self._hs_weights, self._hs_partials, self._hs_ticket, self._hs_out, *dims))
+                (src, self._hs_partials, self._hs_ticket, self._hs_out, *dims))
 
     # --- voting ---------------------------------------------------------------
 
@@ -678,23 +638,6 @@ class HSVCrosshairDetector:
         if ys.size == 0:
             return None
         return float(ys.mean()), float(xs.mean())
-
-    def _weighted_center_inner(self, mask: cp.ndarray, ys: cp.ndarray, xs: cp.ndarray,
-                               weights: cp.ndarray, wm: cp.ndarray):
-        """Gaussian-weighted center over `mask` using precomputed buffers. Mask shape
-        must match the buffers' shape. Reused at both full-res and density-res."""
-        cp.multiply(weights, mask, out=wm)  # mask broadcasts bool->0/1
-        total = float(wm.sum())
-        if total <= 0.0:
-            return None
-        cy = float((wm * ys).sum()) / total
-        cx = float((wm * xs).sum()) / total
-        return cy, cx
-
-    def _vote_weighted_center(self, mask: cp.ndarray):
-        return self._weighted_center_inner(
-            mask, self._w_ys, self._w_xs, self._w_weights, self._w_wm
-        )
 
     def _vote_connected(self, mask: cp.ndarray):
         from cupyx.scipy.ndimage import label  # lazy import; only loaded if scheme used

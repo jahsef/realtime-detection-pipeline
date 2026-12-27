@@ -79,7 +79,7 @@ class DeltaDrain:
 
     Per tick: take `drain_alpha` of what is pending, but never less than
     `min_step_px`. Benched against plain exponential, linear rate and a deadline
-    scheme (src/tests/bench_drain.py):
+    scheme:
 
       - the exponential part makes a big jump start soft instead of teleporting
       - the floor is what removes lag. In steady state the buffer sits small, so the

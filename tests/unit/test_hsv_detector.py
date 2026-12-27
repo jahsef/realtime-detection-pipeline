@@ -1,7 +1,7 @@
 """HSVCrosshairDetector end-to-end behavior.
 
 _ReferenceHeuristicSpam re-implements the CURRENT heuristic_spam chain (fused mask ->
-torch opening -> torch density -> gaussian weighted center) independently of src. It
+torch opening -> torch density -> density centroid) independently of src. It
 is the equivalence oracle: if the production path is ever rewritten (e.g. fused into
 one kernel), it must still agree with this.
 """
@@ -14,7 +14,6 @@ torch = pytest.importorskip("torch")
 import torch.nn as nn  # noqa: E402
 
 from src.aimbot.engine.hsv_crosshair import (  # noqa: E402
-    _GAUSS_EDGE_FACTOR,
     _HSV_BOX_SIZE,
     _HS_RATIO_THRESHOLD,
     _HSV_COLOR_CENTER,
@@ -69,7 +68,7 @@ class _ReferenceHeuristicSpam:
         t = torch.from_dlpack(mask.astype(cp.float32))[None, None]
         with torch.no_grad():
             pooled = self.density(self.opening(t))[0, 0]
-        return _gaussian_center(pooled)
+        return _density_center(pooled)
 
 
 class _MinPool(nn.Module):
@@ -81,20 +80,15 @@ class _MinPool(nn.Module):
         return -self.mp(-x)
 
 
-def _gaussian_center(dense: torch.Tensor):
-    """Weighted centroid in density-grid coords, or None if the map is empty."""
+def _density_center(dense: torch.Tensor):
+    """Centroid in density-grid coords, or None if the map is empty."""
     h, w = dense.shape
     ys = torch.arange(h, device=dense.device, dtype=torch.float32).reshape(h, 1)
     xs = torch.arange(w, device=dense.device, dtype=torch.float32).reshape(1, w)
-    sy = (h * 0.5) / _GAUSS_EDGE_FACTOR
-    sx = (w * 0.5) / _GAUSS_EDGE_FACTOR
-    weights = torch.exp(-(((ys - (h - 1) * 0.5) ** 2) / (2 * sy * sy)
-                          + ((xs - (w - 1) * 0.5) ** 2) / (2 * sx * sx)))
-    wm = weights * dense
-    total = float(wm.sum())
+    total = float(dense.sum())
     if total <= 0.0:
         return None
-    return float((wm * ys).sum()) / total, float((wm * xs).sum()) / total
+    return float((dense * ys).sum()) / total, float((dense * xs).sum()) / total
 
 
 def box_center(row):
@@ -188,18 +182,17 @@ class TestHeuristicSpam:
         assert abs(cy - 320) < 10, f"nametag pulled the centroid to y={cy}"
         assert abs(cx - 320) < 10
 
-    def test_beats_raw_weighted_center_under_false_positives(self):
-        """The docstring's claim: coarse density voting is more FP-robust than running
-        weighted_center straight on the mask."""
+    def test_beats_raw_mask_mean_under_false_positives(self):
+        """Coarse density voting is more FP-robust than averaging the raw mask."""
         frame = crosshair_frame(*FRAME_HW, 320, 320)
         for dy in (-40, -30, 34, 44):
             nametag_bar(frame, 320 + dy, 300, half_w=55)
         frame_gpu = cp.asarray(frame)
         spam_cy, spam_cx = box_center(make_detector("heuristic_spam").detect(frame_gpu))
-        wc_cy, wc_cx = box_center(make_detector("weighted_center").detect(frame_gpu))
+        wc_cy, wc_cx = box_center(make_detector("simple").detect(frame_gpu))
         spam_err = abs(spam_cy - 320) + abs(spam_cx - 320)
         wc_err = abs(wc_cy - 320) + abs(wc_cx - 320)
-        assert spam_err <= wc_err, f"heuristic_spam {spam_err:.1f} vs weighted_center {wc_err:.1f}"
+        assert spam_err <= wc_err, f"heuristic_spam {spam_err:.1f} vs simple {wc_err:.1f}"
 
 class TestTracerMode:
     TRACER_RGB = (230, 150, 180)
@@ -210,7 +203,7 @@ class TestTracerMode:
         return f
 
     def _detector(self):
-        return HSVCrosshairDetector("weighted_center", CLS_ID, FRAME_HW, CROP_HW, kernel="tracer")
+        return HSVCrosshairDetector("simple", CLS_ID, FRAME_HW, CROP_HW, kernel="tracer")
 
     def test_thick_tracer_detected(self):
         assert self._detector().detect(self._streak(3)).shape == (1, 6)

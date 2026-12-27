@@ -11,6 +11,24 @@ from .scope_crosshair import ScopeCrosshairDetector, ScopeRedDotDetector
 _EMPTY_DETS = np.empty((0, 6), dtype=np.float32)
 
 
+CrosshairDetector = HSVCrosshairDetector | ScopeCrosshairDetector | ScopeRedDotDetector
+
+
+def build_crosshair_detector(cfg: dict, frame_hw: tuple[int, int]) -> CrosshairDetector:
+    """The crosshair detector targeting_settings.hsv_settings describes, for frames of frame_hw
+    (ignores hsv_settings.enabled). Shared with scripts/view_crosshair.py."""
+    ts = cfg['targeting_settings']
+    hsv_cfg = ts['hsv_settings']
+    kernel = hsv_cfg['crosshair_kernel']
+    crop = tuple(hsv_cfg['center_crop']) if hsv_cfg['center_crop'] else None
+    if kernel == "scope":
+        return ScopeCrosshairDetector(ts['crosshair_cls_id'], frame_hw)
+    if kernel == "scope+red_dot":
+        return ScopeRedDotDetector(ts['crosshair_cls_id'], frame_hw, crop)
+    return HSVCrosshairDetector(voting_scheme=hsv_cfg['voting_scheme'], crosshair_cls_id=ts['crosshair_cls_id'],
+                                frame_hw=frame_hw, center_crop_hw=crop, kernel=kernel)
+
+
 class DetectionPipeline:
     """
     Owns the full per-frame detection stack: the detector and the optional HSV crosshair
@@ -38,32 +56,11 @@ class DetectionPipeline:
 
         # HSV crosshair detector (separate from main detection but lives here so the
         # pipeline owns all per-frame frame-consumers).
-        self.hsv_detector = self._build_hsv_detector(cfg)
+        self.hsv_detector = (build_crosshair_detector(cfg, self.base_hw_capture)
+                             if cfg['targeting_settings']['hsv_settings']['enabled'] else None)
         # hsv rows can skip the tracker entirely (no track latency on the reticle);
         # the split happens in _apply_crosshair_routing so the loop never re-derives it.
         self.hsv_bypass_tracker = cfg['targeting_settings']['hsv_settings']['bypass_tracker']
-
-    # --- init helpers ---------------------------------------------------------
-
-    def _build_hsv_detector(self, cfg) -> HSVCrosshairDetector | ScopeCrosshairDetector | ScopeRedDotDetector | None:
-        ts = cfg['targeting_settings']
-        hsv_cfg = ts['hsv_settings']
-        if not hsv_cfg['enabled']:
-            return None
-        kernel = hsv_cfg['crosshair_kernel']
-        if kernel == "scope":
-            return ScopeCrosshairDetector(ts['crosshair_cls_id'], self.base_hw_capture)
-        crop = hsv_cfg['center_crop']
-        if kernel == "scope+red_dot":
-            return ScopeRedDotDetector(ts['crosshair_cls_id'], self.base_hw_capture,
-                                       tuple(crop) if crop else None)
-        return HSVCrosshairDetector(
-            voting_scheme=hsv_cfg['voting_scheme'],
-            crosshair_cls_id=ts['crosshair_cls_id'],
-            frame_hw=self.base_hw_capture,
-            center_crop_hw=tuple(crop) if crop else None,
-            kernel=kernel,
-        )
 
     # --- main entry point -----------------------------------------------------
 

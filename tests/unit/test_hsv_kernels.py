@@ -21,7 +21,7 @@ from src.aimbot.engine.hsv_crosshair import (  # noqa: E402
     cupy_red_mask,
     red_mask_suppress,
 )
-from tests.support.fakes import crosshair_frame, nametag_bar  # noqa: E402
+from tests.support.fakes import RETICLE_RGB, crosshair_frame, nametag_bar  # noqa: E402
 
 pytestmark = pytest.mark.gpu
 
@@ -102,12 +102,12 @@ class TestCupyRedMask:
         np.testing.assert_array_equal(got, ref_red_mask(frame, **HSV_ARGS))
 
     def test_nametag_reds_pass_the_mask_too(self):
-        """The three colors in hsv_crosshair.py's header comment. The reticle passes,
-        but so do BOTH nametag reds — s lands at 164/165 against s_min=160. The color
-        gate alone does not separate them, which is exactly why row-suppression +
+        """The reticle and the two nametag reds in hsv_crosshair.py's header comment.
+        Both nametag reds pass (kernel hue 2, S 165/166, V 184/208, inside the fitted box):
+        the color gate alone does not separate them, which is why row-suppression +
         opening + density downsampling exist downstream. Pinned so a future threshold
-        tweak that 'fixes' this is a visible decision."""
-        px = np.asarray([[[222, 40, 14], [184, 75, 65], [208, 84, 73]]], dtype=np.uint8)
+        tweak that changes this is a visible decision."""
+        px = np.asarray([[RETICLE_RGB, [184, 75, 65], [208, 84, 73]]], dtype=np.uint8)
         got = cp.asnumpy(cupy_red_mask(cp.asarray(px), **HSV_ARGS))
         assert got[0, 0], "game reticle red must survive the mask"
         assert got[0, 1] and got[0, 2], "nametag reds currently survive the color gate"
@@ -137,7 +137,7 @@ class TestRedMaskSuppress:
         """The nametag case the heuristic exists for: a 1px-tall, 200px-wide red bar
         has huge row sums and tiny column sums, so every pixel of it dies."""
         frame = np.zeros((240, 240, 3), dtype=np.uint8)
-        frame[100, 20:220] = (222, 40, 14)
+        frame[100, 20:220] = RETICLE_RGB
         raw = cp.asnumpy(cupy_red_mask(cp.asarray(frame), **HSV_ARGS))
         fused = cp.asnumpy(red_mask_suppress(cp.asarray(frame), **HSV_ARGS))
         assert raw.sum() == 200

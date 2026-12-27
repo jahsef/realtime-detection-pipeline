@@ -54,7 +54,7 @@
         "hsv_settings": {
             "enabled": true,
             "center_crop": [240, 240],
-            "_doc_voting_scheme": "simple, weighted_center, connected, heuristic_spam",
+            "_doc_voting_scheme": "simple, connected, heuristic_spam",
             "voting_scheme": "heuristic_spam",
             "_doc_crosshair_kernel": "red_dot, tracer (not heuristic_spam), scope (own 400px crop, ignores voting_scheme), scope+red_dot (heuristic_spam only, scope wins)",
             "crosshair_kernel": "scope+red_dot",

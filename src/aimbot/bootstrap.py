@@ -55,7 +55,7 @@ def validate_targeting_config(cfg: dict) -> None:
         if kernel == "tracer" and scheme == "heuristic_spam":
             raise ValueError(
                 "Invalid targeting configuration: crosshair_kernel 'tracer' does not work with "
-                "voting_scheme 'heuristic_spam' (it filters out thin tracer streaks). Use 'weighted_center'."
+                "voting_scheme 'heuristic_spam' (it filters out thin tracer streaks). Use 'simple' or 'connected'."
             )
 
 

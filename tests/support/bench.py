@@ -1,6 +1,6 @@
 """Timing helpers for the perf suite.
 
-Two sampling styles, matching what the existing src/tests/bench_*.py scripts do:
+Two sampling styles:
   sprint_bench  -> mean of N inner iters per sample. kills timer overhead for
                    sub-microsecond calls, but hides the tail.
   sample_bench  -> one measurement per sample. keeps the tail, which is what

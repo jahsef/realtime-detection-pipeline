@@ -48,7 +48,7 @@ should train with a variety of frametimes as well. synthetic slowing down is pro
 probably important to get mouse movement data without deltas to execute as well, good pretext task of just mouse movements generally vs mouse movements on a target
 
 update logging from our utils log() -> stdlib logging.debug(). apparently those use lazy execution. benched 2026-06-11: 1.63 microseconds per discarded call (vs 0.13 stdlib lazy), 8 calls -> ~13 microseconds/frame, 7 ms frametimes -> ~0.19% performance loss. worth considering in the future
-if done: cfg logging level must move from logger 'aimbot' to 'src.aimbot' subtree, aimbot.py needs explicit logger name (runs as __main__), update fart_avgpool.py log import
+if done: cfg logging level must move from logger 'aimbot' to 'src.aimbot' subtree, aimbot.py needs explicit logger name (runs as __main__)
 
 FIXED 2026-07-26 — precision_sr could lock onto a phantom forever. hysteresis only covers
   frames where the crop finds NOTHING; ANY detection inside the crop refreshes the lock,

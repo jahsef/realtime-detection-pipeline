@@ -58,7 +58,7 @@ class TestValidateTargetingConfig:
     def test_scope_red_dot_needs_heuristic_spam(self, cfg):
         cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "scope+red_dot"
         self.validate(cfg)
-        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "weighted_center"
+        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "simple"
         with pytest.raises(ValueError, match="heuristic_spam"):
             self.validate(cfg)
 
@@ -67,9 +67,9 @@ class TestValidateTargetingConfig:
         cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "vibes"
         self.validate(cfg)
 
-    def test_tracer_kernel_with_weighted_center_is_fine(self, cfg):
+    def test_tracer_kernel_with_simple_is_fine(self, cfg):
         cfg["targeting_settings"]["hsv_settings"]["crosshair_kernel"] = "tracer"
-        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "weighted_center"
+        cfg["targeting_settings"]["hsv_settings"]["voting_scheme"] = "simple"
         self.validate(cfg)
 
     def test_voting_scheme_unchecked_when_hsv_disabled(self, cfg):

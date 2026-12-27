@@ -1,9 +1,9 @@
 import cupy as cp
 import numpy as np
 
-from .hsv_crosshair import _GAUSS_EDGE_FACTOR, HSVCrosshairDetector, HostResult, box_row, pitched_rgb
+from .hsv_crosshair import HSVCrosshairDetector, HostResult, box_row, pitched_rgb
 
-# all thresholds were tuned at this crop on data/scope_hsv_template_shenanigans (see src/tests/scope_cross.py)
+# all thresholds were tuned at this crop on data/scope_hsv_template_shenanigans (see scripts/eval_scope.py)
 _SCOPE_CROP = 400
 _SCOPE_KS = (4, 12)
 _SCOPE_CONTRAST = 25
@@ -224,7 +224,8 @@ class ScopeCrosshairDetector:
         self._out = cp.empty(5, dtype=cp.float64) if out is None else out
         self._result = HostResult(5)
         c = np.arange(self.roi) - (self.roi - 1) / 2
-        sigma = (self.roi / 2) / _GAUSS_EDGE_FACTOR
+        # corner weight ~0.25 of centre: exp(-d²/2σ²) = 0.25 at d = roi/2 -> σ = (roi/2) / sqrt(2 ln 4)
+        sigma = (self.roi / 2) / np.sqrt(2 * np.log(4))
         self._prior = cp.asarray(np.exp(-c ** 2 / (2 * sigma ** 2)))
         tiles = (self.roi + _TILE - 1) // _TILE
         self._grid = (tiles, tiles)

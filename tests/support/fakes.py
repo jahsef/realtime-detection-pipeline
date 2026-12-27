@@ -74,10 +74,14 @@ class FakeWin32:
         self.mouse_events.append((flags, dx, dy))
 
 
-def crosshair_frame(h, w, cy, cx, arm=12, thickness=2, seed=0, noise=True):
-    """RGB uint8 frame with a saturated-red plus-shaped reticle at (cy, cx).
+# HSV (0, 183, 204): a common sample in data/crosshair_hsv.txt, near the median of the samples
+# the red_dot thresholds keep (docs/crosshair_hsv.md)
+RETICLE_RGB = (204, 58, 58)
 
-    Red is (222, 40, 14) — the real game reticle color noted in hsv_crosshair.py.
+
+def crosshair_frame(h, w, cy, cx, arm=12, thickness=2, seed=0, noise=True):
+    """RGB uint8 frame with a red plus-shaped reticle (RETICLE_RGB) at (cy, cx).
+
     Background noise is deliberately kept off the red hue band so it can't leak
     into the mask.
     """
@@ -92,8 +96,8 @@ def crosshair_frame(h, w, cy, cx, arm=12, thickness=2, seed=0, noise=True):
     half = thickness // 2 + 1
     y0, y1 = max(0, cy - arm), min(h, cy + arm + 1)
     x0, x1 = max(0, cx - arm), min(w, cx + arm + 1)
-    frame[y0:y1, max(0, cx - half):min(w, cx + half + 1)] = (222, 40, 14)
-    frame[max(0, cy - half):min(h, cy + half + 1), x0:x1] = (222, 40, 14)
+    frame[y0:y1, max(0, cx - half):min(w, cx + half + 1)] = RETICLE_RGB
+    frame[max(0, cy - half):min(h, cy + half + 1), x0:x1] = RETICLE_RGB
     return frame
 
 

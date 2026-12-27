@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-DATA = Path(__file__).resolve().parents[2] / "data" / "scope_hsv_template_shenanigans"
+DATA = Path(__file__).resolve().parents[1] / "data" / "scope_hsv_template_shenanigans"
 
 CROP = 400
 # thin reticles are a ~1px dark core with ~3px antialiased falloff; thick-bar reticles are ~16px wide at CROP

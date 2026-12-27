@@ -4,7 +4,7 @@ Answers one question: after you physically release RMB, how long does each sourc
 reporting 'pressed'? Run it, hold and release right click a bunch of times (in game if
 you can, that's the case that matters), then Ctrl+C.
 
-    python -m src.tests.diag_rmb
+    python -m scripts.diag_rmb
 
 Reports the lag between the hook seeing a release and the polled state seeing it. A
 consistently positive lag on release is the aimbot's "still moving after I let go".

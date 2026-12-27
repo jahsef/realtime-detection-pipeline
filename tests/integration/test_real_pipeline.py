@@ -86,11 +86,17 @@ class TestRealCamera:
             pytest.skip("camera has no zero-copy grab")
         first_frame(bot)
         assert model._fused, "kwingrab + engine should take the zero-copy path"
-        kwingrab._lib.kg_refresh(cam._h)  # serve the same frame to both paths
-        fused = bot._stage_capture().copy()
-        engine_in = model.model.input_buffer.copy()
-        kwingrab._lib.kg_refresh(cam._h)
-        plain = cam.grab()
+        for _ in range(20):  # retry if a new screen frame lands between the two grabs
+            pts = cam.stats()[2]
+            kwingrab._lib.kg_refresh(cam._h)  # serve the same frame to both paths
+            fused = bot._stage_capture().copy()
+            engine_in = model.model.input_buffer.copy()
+            kwingrab._lib.kg_refresh(cam._h)
+            plain = cam.grab()
+            if cam.stats()[2] == pts:
+                break
+        else:
+            pytest.skip("screen kept changing; could not grab one frame twice")
         np.testing.assert_array_equal(fused.get(), plain.get())
         np.testing.assert_array_equal(engine_in.get(), model._preprocess_cp(plain).get())
 
