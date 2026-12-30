@@ -103,14 +103,14 @@ class TestCupyRedMask:
 
     def test_nametag_reds_pass_the_mask_too(self):
         """The reticle and the two nametag reds in hsv_crosshair.py's header comment.
-        Both nametag reds pass (kernel hue 2, S 165/166, V 184/208, inside the fitted box):
-        the color gate alone does not separate them, which is why row-suppression +
-        opening + density downsampling exist downstream. Pinned so a future threshold
-        tweak that changes this is a visible decision."""
+        Both nametag reds have kernel hue 2, just outside the fitted 179..1 hue window, so
+        the color gate rejects them; row-suppression + opening + density downsampling still
+        handle other red false positives downstream. Pinned so a future threshold tweak
+        that lets them back in is a visible decision."""
         px = np.asarray([[RETICLE_RGB, [184, 75, 65], [208, 84, 73]]], dtype=np.uint8)
         got = cp.asnumpy(cupy_red_mask(cp.asarray(px), **HSV_ARGS))
         assert got[0, 0], "game reticle red must survive the mask"
-        assert got[0, 1] and got[0, 2], "nametag reds currently survive the color gate"
+        assert not got[0, 1] and not got[0, 2], "nametag reds are outside the hue window"
 
     def test_batch_dim_round_trips(self):
         frame = _mixed_frame(64, 64)

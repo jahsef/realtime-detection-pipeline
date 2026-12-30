@@ -19,6 +19,13 @@ class MouseMover:
         self.jitter_strength = jitter_strength
         self.overshoot_strength = overshoot_strength
         self.overshoot_chance = overshoot_chance
+        self.on_emit = None  # optional callback(dx, dy) after each movement is sent (recording, camera log)
+        self._cc_x = self._cc_y = 0.0  # move_counts remainder, so sub-count commands are not lost
+
+    def _emit(self, x: int, y: int) -> None:
+        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, x, y)
+        if self.on_emit is not None:
+            self.on_emit(x, y)
     
     def _shape_delta(self, dx: float, dy: float) -> tuple[float, float]:
         """raw deltas -> sensitivity-scaled, humanized floats. No rounding, no output,
@@ -32,8 +39,25 @@ class MouseMover:
         humanized_xy = self._shape_delta(dx, dy)
         round_x, round_y = round(humanized_xy[0]), round(humanized_xy[1])
         log(f'moving mouse: {round_x,round_y}', "DEBUG")
-        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, round_x, round_y)
+        self._emit(round_x, round_y)
         return (round_x ,round_y)
+
+    def move_counts(self, dx: float, dy: float) -> tuple[int, int]:
+        """Movement already in mouse counts (the aim controller's output): no sensitivity curve,
+        no humanizing. The fraction below one count is carried to the next call."""
+        self._cc_x += float(dx)
+        self._cc_y += float(dy)
+        x, y = math.trunc(self._cc_x), math.trunc(self._cc_y)
+        self._cc_x -= x
+        self._cc_y -= y
+        if x or y:
+            self._emit(x, y)
+        return x, y
+
+    @property
+    def pending_counts(self) -> tuple[float, float]:
+        """Queued but not yet sent. The direct mover sends at once, so nothing is."""
+        return 0.0, 0.0
 
     def pull(self, dx: float, dy: float) -> None:
         """Movement that is not aim (recoil), in raw screen px — no sensitivity curve,
@@ -41,7 +65,7 @@ class MouseMover:
         x, y = round(dx), round(dy)
         if x or y:
             log(f'pull: {x},{y}', "DEBUG")
-            win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, x, y)
+            self._emit(x, y)
 
     def _humanize_movement(self,dx:float, dy:float) -> tuple[float,float]:
         
@@ -124,9 +148,11 @@ class DeltaDrain:
         self._ema_y = 0.0
 
     def add(self, dx: float, dy: float) -> None:
+        # float(): callers pass numpy scalars (tracker boxes are float32), and math.trunc in
+        # tick() rejects np.float32, which would kill the mouse thread
         with self._lock:
-            self._px += dx
-            self._py += dy
+            self._px += float(dx)
+            self._py += float(dy)
 
     @property
     def pending(self) -> tuple[float, float]:
@@ -206,6 +232,14 @@ class ThreadedMouseMover(MouseMover):
         self.drain.add(dx, dy)
         log(f'queued pull: {dx:.2f},{dy:.2f}', "DEBUG")
 
+    def move_counts(self, dx: float, dy: float) -> tuple[int, int]:
+        self.drain.add(dx, dy)  # the drain carries fractions itself
+        return round(dx), round(dy)
+
+    @property
+    def pending_counts(self) -> tuple[float, float]:
+        return self.drain.pending
+
     def start(self) -> None:
         if self._thread is not None:
             return
@@ -228,7 +262,7 @@ class ThreadedMouseMover(MouseMover):
             self.ticks += 1
             step_x, step_y = self.drain.tick()
             if step_x or step_y:
-                win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, step_x, step_y)
+                self._emit(step_x, step_y)
 
     def stop(self) -> None:
         self._stop.set()

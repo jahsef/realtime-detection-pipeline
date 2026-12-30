@@ -68,7 +68,27 @@
         "projectile_velocity": 2000.0,
         "zoom_interpolation_frames": 69,
         "base_head_offset": 0.35,
-        "min_frames_to_target": 0
+        "min_frames_to_target": 0,
+        "aim_controller": {
+            "_doc": "model-based aim, docs/aim_controller.md. replaces the lead_target momentum buffer; lead_target turns on its velocity lead. px_per_count [x, y] at zoom 1 and full ADS zoom, refit with scripts/fit_recording.py",
+            "enabled": true,
+            "px_per_count_hip": [0.156, 0.2],
+            "px_per_count_ads": [0.289, 0.312],
+            "_doc_hand_offset": "your mouse movement while locked on is kept as an aim offset instead of being corrected. keep: share kept (1 all, 0 = corrected straight back). tau_s: how long it takes to fade back to the bot's aim point once your hand stops",
+            "hand_offset_keep": 0.15,
+            "hand_offset_tau_s": 0.2,
+            "_doc_features": "switch controller parts on/off. all false = the old controller (raw error x sensitivity). smooth_position: filtered target instead of raw box. in_flight: count sent-but-not-yet-visible moves as done (no overshoot at high sens). lookahead: aim ahead by the screen delay. feedforward: follow target speed, 0..1 strength (true = 1): this is what stops it trailing movers; at sens 0.25 a 300 px/s target trails by ~85 px without it, ~1 px with it. lookahead alone only adds ~2 px. integral: remove steady offsets. hand_offset: keep your mouse moves. stale_hold: hold on repeated frames. tracker_cmc: tracker compensates camera turns",
+            "features": {
+                "smooth_position": false,
+                "in_flight": true,
+                "lookahead": true,
+                "feedforward": true,
+                "integral": true,
+                "hand_offset": true,
+                "stale_hold": true,
+                "tracker_cmc": true
+            }
+        }
     },
     "tracker_settings": {
         "_doc_tracker_impl": "'ultralytics', 'ultralytics_vectorized', 'cpp'. non-ultralytics requires c_bytetracker from github.com/jahsef/c_bytetracker",

@@ -57,6 +57,11 @@ _CFG = {
         "zoom_interpolation_frames": 69,
         "base_head_offset": 0.35,
         "min_frames_to_target": 2,
+        "aim_controller": {
+            "enabled": False,
+            "px_per_count_hip": [0.156, 0.2],
+            "px_per_count_ads": [0.289, 0.312],
+        },
     },
     "tracker_settings": {"tracker_impl": "cpp"},
     "gui_settings": {

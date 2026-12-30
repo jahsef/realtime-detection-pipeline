@@ -25,7 +25,11 @@ from src.aimbot.engine.hsv_crosshair import (  # noqa: E402
     HSVCrosshairDetector,
     red_mask_suppress,
 )
-from tests.support.fakes import crosshair_frame, nametag_bar  # noqa: E402
+from tests.support.fakes import RETICLE_RGB, crosshair_frame, nametag_bar  # noqa: E402
+
+# the real nametag reds no longer pass the color gate, so false-positive bars are painted in
+# the reticle's own red: the worst case, which only the voting stage can reject
+FP_RGB = RETICLE_RGB
 
 pytestmark = pytest.mark.gpu
 
@@ -177,7 +181,7 @@ class TestHeuristicSpam:
         onto it — row-suppression plus density smoothing is the whole point."""
         det = make_detector()
         frame = crosshair_frame(*FRAME_HW, 320, 320)
-        nametag_bar(frame, 290, 320, half_w=60)
+        nametag_bar(frame, 290, 320, half_w=60, color=FP_RGB)
         cy, cx = box_center(det.detect(cp.asarray(frame)))
         assert abs(cy - 320) < 10, f"nametag pulled the centroid to y={cy}"
         assert abs(cx - 320) < 10
@@ -186,7 +190,7 @@ class TestHeuristicSpam:
         """Coarse density voting is more FP-robust than averaging the raw mask."""
         frame = crosshair_frame(*FRAME_HW, 320, 320)
         for dy in (-40, -30, 34, 44):
-            nametag_bar(frame, 320 + dy, 300, half_w=55)
+            nametag_bar(frame, 320 + dy, 300, half_w=55, color=FP_RGB)
         frame_gpu = cp.asarray(frame)
         spam_cy, spam_cx = box_center(make_detector("heuristic_spam").detect(frame_gpu))
         wc_cy, wc_cx = box_center(make_detector("simple").detect(frame_gpu))

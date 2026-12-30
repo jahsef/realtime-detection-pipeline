@@ -2,9 +2,10 @@
 
 One always-on-top window over the live capture (or --video), panels left to right:
   frame
-  old red_dot        the previous hand-tuned thresholds (hue 0 +/- 5, S 161..255, V 140..255)
-  new red_dot        the current fitted thresholds in hsv_crosshair.py; pixels it adds over old
-                     are green, pixels it drops are magenta
+  previous red_dot   the first fit (hue 172 +/- 10, S 150..225, V 160..224)
+  current red_dot    the default thresholds in hsv_crosshair.py (refit with the second sample batch,
+                     hue 0 +/- 1, S 150..214, V 160..234); pixels it adds over previous are green,
+                     pixels it drops are magenta
 
     python scripts/oneoff_hsv_compare_viewer.py [--video clip.mp4] [--scale 2]
 """
@@ -27,9 +28,9 @@ from src.aimbot.engine import hsv_crosshair as hx  # noqa: E402
 from scripts._topmost import keep_above  # noqa: E402
 
 # (color_center, color_range, s_min, v_min, s_max, v_max), cupy_red_mask's argument order
-CURRENT = (0, 10, 161, 140, 255, 255)  # previous hand-tuned values
+CURRENT = (172, 20, 150, 160, 225, 224)  # previous fit
 FITTED = (hx._HSV_COLOR_CENTER, hx._HSV_COLOR_RANGE, hx._HSV_S_MIN, hx._HSV_V_MIN, hx._HSV_S_MAX, hx._HSV_V_MAX)
-WINDOW = "old vs new red_dot"
+WINDOW = "previous vs current red_dot"
 CAPTURE = (640, 640)
 
 
@@ -76,8 +77,8 @@ def main():
         fit_vis[added] = (0, 255, 0)
         fit_vis[dropped] = (255, 0, 255)
         panels = [rgb.copy(), cur_vis, fit_vis]
-        labels = ["frame", f"old: {int(current.sum())} px",
-                  f"new: {int(fitted.sum())} px, +{int(added.sum())} green, -{int(dropped.sum())} magenta"]
+        labels = ["frame", f"previous: {int(current.sum())} px",
+                  f"current: {int(fitted.sum())} px, +{int(added.sum())} green, -{int(dropped.sum())} magenta"]
         for panel, text in zip(panels, labels):
             for color, thick in (((0, 0, 0), 3), ((255, 255, 255), 1)):
                 cv2.putText(panel, text, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, thick, cv2.LINE_AA)

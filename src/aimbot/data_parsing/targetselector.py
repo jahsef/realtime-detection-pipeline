@@ -152,6 +152,18 @@ class TargetSelector:
         # ~7% far at ADS zoom (~10% hip fire). 0.43 keeps the same effective drop on them.
         self.DISTANCE_CALIBRATION_FACTOR = 0.43
         self.MIN_DISTANCE = 1.0  # studs; floor so degenerate boxes can't NaN the drop math
+        # the crosshair detector misses the dot on ~25% of ADS frames (recordings); falling back to
+        # the window centre then jumps the aim by the dot's offset, so the last position is held
+        # for this many get_deltas calls first. the dot only moves with sway and recoil
+        self.CROSSHAIR_HOLD_FRAMES = 12
+        # while firing the detector sometimes picks something red lower in the scope (tracer, flash)
+        # for a frame, ~75 px from the dot; the real dot moves < 8 px per frame (p99, recordings,
+        # firing included). A detection further than this from the last position counts as a
+        # miss; the allowance grows while the dot is held, since it may have drifted meanwhile
+        self.CROSSHAIR_MAX_JUMP_PX = 15.0
+        self.CROSSHAIR_JUMP_PER_HELD_FRAME_PX = 3.0
+        self._last_crosshair = None
+        self._crosshair_age = 0
         
         
 
@@ -197,6 +209,14 @@ class TargetSelector:
         self._wma_w = (w / w.sum())[::-1].copy()
         self.target_lru = OrderedDict()
         self.last_target_id = None #for target-aware momentum decay
+        # (track_id, distance, screen_drop, lead_x, lead_y) of the last get_deltas pick, None if
+        # it picked nothing; read by the session recorder. distance/drop/lead are None when unused
+        self.last_aim = None
+        # inputs for the aim controller from the last get_deltas pick, None if it picked nothing:
+        # dict(err=(x, y) aim point - crosshair unrounded, tid, tof, dist, ppr). Its own lead
+        # replaces lead_target's when aim_controller.enabled
+        self.last_pick = None
+        self._controller_on = cfg['targeting_settings'].get('aim_controller', {}).get('enabled', False)
         
 
     def _calculate_distance(self, detection):
@@ -286,12 +306,26 @@ class TargetSelector:
         # use the closest-to-window-center; otherwise fall back to window center.
         crosshair_mask = detections[:,6]  == self.crosshair_cls_id
         if crosshair_mask.any():
-            crosshair_detections = detections[crosshair_mask]
-            closest_crosshair, _ = self._get_closest_detection(crosshair_detections,reference_point=self.detection_window_center)
-            x1,y1,x2,y2 = closest_crosshair[:4]
+            X = detections[crosshair_mask]
             # true center, same as the enemy aim point; flooring biased aim up-left by up to 1 px
-            return ((x1+x2)/2, (y1+y2)/2)
+            cx, cy = (X[:, 0] + X[:, 2]) / 2, (X[:, 1] + X[:, 3]) / 2
+            last = self._last_crosshair
+            if last is None:
+                i = int(np.argmin(np.abs(cx - self.detection_window_center[0]) + np.abs(cy - self.detection_window_center[1])))
+                accept = True
+            else:
+                d = np.hypot(cx - last[0], cy - last[1])
+                i = int(np.argmin(d))
+                accept = d[i] <= self.CROSSHAIR_MAX_JUMP_PX + self.CROSSHAIR_JUMP_PER_HELD_FRAME_PX * self._crosshair_age
+            if accept:
+                self._last_crosshair = (float(cx[i]), float(cy[i]))
+                self._crosshair_age = 0
+                return self._last_crosshair
 
+        if self._last_crosshair is not None and self._crosshair_age < self.CROSSHAIR_HOLD_FRAMES:
+            self._crosshair_age += 1
+            return self._last_crosshair
+        self._last_crosshair = None
         return self.detection_window_center
     
     def _select_enemy(self, detections: np.ndarray, prioritize_oldest: bool):
@@ -316,6 +350,10 @@ class TargetSelector:
         scaled (post-sens) actuation here would understate true target movement."""
         self.buffer.push(raw_deltas[0], raw_deltas[1])
     
+    def forget_crosshair(self):
+        """Drop the held crosshair position (out of ADS, the dot is gone)."""
+        self._last_crosshair = None
+
     def reset_zoom(self):
         """resets zoom for when you aren't right clicking anymore"""
         self.zoom = self.base_zoom
@@ -355,6 +393,8 @@ class TargetSelector:
         [x1, y1, x2, y2, track_id, confidence, class_id, Strack idx, start_frame, last_frame]
         """
         ts_cfg = self._ts
+        self.last_aim = None
+        self.last_pick = None
         selected = self._select_enemy(detections, ts_cfg['prioritize_oldest'])
         if selected is None:
             return (0,0) #no enemies
@@ -368,7 +408,8 @@ class TargetSelector:
         if self.head_toggle:
             aim_y -= h * self.base_head_offset
         
-
+        predicted_dist = screen_drop = lead_pixels_x = lead_pixels_y = None
+        predicted_bullet_travel_time = 0.0
 
         if self.predict_drop:
             predicted_dist = self._calculate_distance(highest_prio_enemy_detection)
@@ -377,7 +418,7 @@ class TargetSelector:
             screen_drop = self._convert_to_screen_drop(real_drop,predicted_dist)
             aim_y -= screen_drop
             #if leading target is on then predicting drop is almost definitely on
-            if ts_cfg['lead_target']:
+            if ts_cfg['lead_target'] and not self._controller_on:
                 #lead target function handles all the sensitivity lead scaling etc
                 unscaled_deltas = self._get_deltas((aim_x, aim_y), crosshair_xy=crosshair)
                 target_id = highest_prio_enemy_detection[4]
@@ -394,6 +435,12 @@ class TargetSelector:
                 log(f'predicted screen drop:{screen_drop}', "DEBUG")
         aim_xy = (aim_x, aim_y) #since tuples immutable
         deltas = self._get_deltas(aim_xy,crosshair)
+        self.last_aim = (highest_prio_enemy_detection[4], predicted_dist, screen_drop, lead_pixels_x, lead_pixels_y)
+        self.last_pick = dict(err=(aim_x - crosshair[0], aim_y - crosshair[1]),
+                              xhair=(crosshair[0] - self.detection_window_center[0],
+                                     crosshair[1] - self.detection_window_center[1]),
+                              tid=highest_prio_enemy_detection[4],
+                              tof=predicted_bullet_travel_time, dist=predicted_dist, ppr=self._drop_ppr)
 
 
         if _LOGGER.isEnabledFor(_DEBUG):

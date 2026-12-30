@@ -28,11 +28,23 @@ class RecordingMouse:
 
     def __init__(self):
         self.moves = []
+        self.counts = []
+        self.pulls = []
 
     def move_mouse_humanized(self, dx, dy):
         out = (round(dx), round(dy))
         self.moves.append((out, time.perf_counter()))
         return out
+
+    def move_counts(self, dx, dy):
+        self.counts.append((dx, dy))
+        return round(dx), round(dy)
+
+    pending_counts = (0.0, 0.0)
+    on_emit = None
+
+    def pull(self, dx, dy):
+        self.pulls.append((dx, dy))
 
 
 def tracked_rows(rows) -> np.ndarray:

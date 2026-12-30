@@ -83,13 +83,13 @@ def cupy_red_mask(rgb_gpu: cp.ndarray, color_center: int, color_range: int,
 
 # red_dot crosshair thresholds, from scripts/optimize_hsv.py (--beta 0.5 --margin 0.1) on
 # data/crosshair_hsv.txt vs the tracer / non-tracer / non-crosshair samples; see docs/crosshair_hsv.md
-# for the settings, scores and the previous hand-tuned values
-_HSV_COLOR_CENTER = 172
-_HSV_COLOR_RANGE = 20
+# for the settings, scores and the previous values (first fit, hand-tuned)
+_HSV_COLOR_CENTER = 0
+_HSV_COLOR_RANGE = 2
 _HSV_S_MIN = 150
-_HSV_S_MAX = 225
+_HSV_S_MAX = 214
 _HSV_V_MIN = 160
-_HSV_V_MAX = 224
+_HSV_V_MAX = 234
 # tracer kernel thresholds, from scripts/optimize_hsv.py on data/*tracer_hsv.txt
 _TRACER_HSV_COLOR_CENTER = 159
 _TRACER_HSV_COLOR_RANGE = 42
@@ -443,8 +443,8 @@ class HostResult:
 # kernel HSV (hue truncates where OpenCV rounds, so it can read 1 lower than pixel_hsv.py):
 # crosshair    rgb(204, 58, 58)  -> (0, 183, 204), typical of data/crosshair_hsv.txt
 #              (an older note had rgb(222, 40, 14) -> (4, 239, 222), outside the fitted box)
-# names(1)     rgb(184, 75, 65)  -> (2, 165, 184), passes the color gate
-# names(2)     rgb(208, 84, 73)  -> (2, 166, 208), passes the color gate
+# names(1)     rgb(184, 75, 65)  -> (2, 165, 184), rejected (hue window is 179..1)
+# names(2)     rgb(208, 84, 73)  -> (2, 166, 208), rejected (hue window is 179..1)
 class HSVCrosshairDetector:
     """
     Red-crosshair detector backed by the fused HSV kernel + a configurable

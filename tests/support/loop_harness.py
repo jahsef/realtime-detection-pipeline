@@ -47,6 +47,7 @@ def bare_aimbot(cfg, *, tracker=None, mousemover=None, inputdetector=None, fps=1
 
     bot._frame_count = 0
     bot._lmb_was_down = False
+    bot.recorder = None
     return bot
 
 

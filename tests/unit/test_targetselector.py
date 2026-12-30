@@ -372,3 +372,35 @@ class TestZoomAndRouting:
     def test_target_memory_unused_without_prioritize_oldest(self, ts):
         ts.refresh_target_memory(tracked_rows([enemy(0, 0, 40, 80, 1)]))
         assert not ts.target_lru
+
+
+def test_crosshair_is_held_through_short_detector_misses():
+    from tests.support.cfg import default_cfg
+    from tests.support.loop_harness import bare_aimbot
+    ts = bare_aimbot(default_cfg()).target_selector
+    dot = np.array([[300, 330, 310, 340, -1, 0.9, ts.crosshair_cls_id, 0, 0, 0]], dtype=np.float64)
+    none = dot[:0]
+    assert ts._get_crosshair(dot) == (305.0, 335.0)
+    for _ in range(ts.CROSSHAIR_HOLD_FRAMES):
+        assert ts._get_crosshair(none) == (305.0, 335.0)
+    assert ts._get_crosshair(none) == ts.detection_window_center  # held too long: centre again
+    ts._get_crosshair(dot)
+    ts.forget_crosshair()  # RMB released
+    assert ts._get_crosshair(none) == ts.detection_window_center
+
+
+def test_crosshair_jump_to_a_false_detection_is_ignored():
+    """While firing, something red ~75 px below the dot was detected for a frame and picked as the
+    crosshair, flicking the aim."""
+    from tests.support.cfg import default_cfg
+    from tests.support.loop_harness import bare_aimbot
+    ts = bare_aimbot(default_cfg()).target_selector
+    cls = ts.crosshair_cls_id
+    row = lambda x, y: [x - 3, y - 3, x + 3, y + 3, -1, 0.9, cls, 0, 0, 0]
+    assert ts._get_crosshair(np.array([row(320, 305)], np.float64)) == (320.0, 305.0)
+    # only a far-off detection: a miss, the dot is held
+    assert ts._get_crosshair(np.array([row(320, 380)], np.float64)) == (320.0, 305.0)
+    # both: the one near the dot wins even though the false one is nearer the window centre
+    assert ts._get_crosshair(np.array([row(320, 312), row(320, 321)], np.float64)) == (320.0, 312.0)
+    # small real movement is followed
+    assert ts._get_crosshair(np.array([row(323, 316)], np.float64)) == (323.0, 316.0)
